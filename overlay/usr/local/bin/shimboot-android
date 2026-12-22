@@ -69,7 +69,33 @@ if os.path.exists(path):
     with open(path, "w") as f:
         f.write("\n".join(lines) + "\n")
 PY
+  allow_uncertified_vulkan || echo "could not set up Vulkan for wgpu apps"
   echo "Android graphics: ${gpu:-processor only}"
+}
+
+# Apps built on wgpu refuse a Vulkan driver without certification, such as ours,
+# unless this variable is set. Android clears its environment at startup, so put
+# the variable in a copy of the file that sets it up, mounted over the original.
+allow_uncertified_vulkan() {
+  local conf=$DATA/lxc/waydroid/config file=$DATA/shimboot.environ.rc dir ok=""
+  [ -f "$conf" ] && [ -f $DATA/images/system.img ] || return 0
+  sed -i '/shimboot\.environ\.rc/d' "$conf"
+  dir=$(mktemp -d)
+  if mount -o ro,loop $DATA/images/system.img "$dir"; then
+    sed '0,/^ *export ANDROID_ROOT /s//    export WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER 1\n&/' \
+      "$dir/init.environ.rc" > "$file" && grep -q WGPU_ALLOW "$file" && ok=1
+    umount "$dir"
+  fi
+  rmdir "$dir"
+  [ -n "$ok" ] || return 1
+  chmod 0644 "$file"
+  echo "lxc.mount.entry = $file init.environ.rc none bind,ro 0 0" >> "$conf"
+}
+
+# On-screen keyboard only while the screen is folded; shimboot-tablet-mode
+# switches it when that changes.
+keyboard() {
+  android settings put secure show_ime_with_hard_keyboard "$([ -e /run/shimboot-tablet ] && echo 1 || echo 0)" || true
 }
 
 start() {
@@ -81,7 +107,7 @@ start() {
   echo "Starting Android (about a minute)..."
   local i
   for i in $(seq 60); do
-    [ "$(android getprop sys.boot_completed | tr -d '\r')" = 1 ] && { echo "Android is running."; return; }
+    [ "$(android getprop sys.boot_completed | tr -d '\r')" = 1 ] && { keyboard; echo "Android is running."; return; }
     sleep 3
   done
   die "Android did not start. Restart the Chromebook and try again."

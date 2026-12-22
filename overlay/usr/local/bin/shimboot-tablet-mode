@@ -83,7 +83,23 @@ def screen_keyboard(on):
     return done
 
 
+def android_keyboard(on):
+    """Let a running Android show its on-screen keyboard only while folded."""
+    if os.path.exists("/sys/class/net/waydroid0"):
+        subprocess.Popen(["timeout", "20", "waydroid", "shell", "--", "settings", "put", "secure",
+                          "show_ime_with_hard_keyboard", str(int(on))],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def folded_flag(on):
+    if on:
+        open("/run/shimboot-tablet", "w").close()
+    elif os.path.exists("/run/shimboot-tablet"):
+        os.unlink("/run/shimboot-tablet")
+
+
 def main():
+    folded_flag(False)
     path = find_angle()
     if not path:
         print("no hinge sensor here")
@@ -110,6 +126,8 @@ def main():
         if want != tablet:
             tablet = want
             print(f"{'tablet' if tablet else 'laptop'} ({angle} degrees)", flush=True)
+            folded_flag(tablet)
+            android_keyboard(tablet)
             release(held)
             if tablet:
                 hold(held)
