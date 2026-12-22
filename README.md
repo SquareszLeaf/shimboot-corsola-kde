@@ -2,7 +2,7 @@
 
 A ready-to-use Linux desktop (Debian 13, KDE Plasma 6) that boots from an SD card or USB stick on corsola Chromebooks, built on [Shimboot](https://github.com/ading2210/shimboot). The firmware and the internal storage are left alone. Developed and tested on one device, the **Lenovo 300e Yoga Chromebook Gen 4** (MediaTek Kompanio 520, arm64); other corsola models are untested.
 
-**Works, beyond stock Shimboot:** GPU acceleration, headphone jack, sleep, Steam (ARM client; small 2D games), Minecraft installer, Google Chrome, Game Mode, updates without reflashing, and Shimboot Hub, an app that controls all of it.
+**Works, beyond stock Shimboot:** GPU acceleration, headphone jack, sleep, tablet mode, Steam (ARM client; small 2D games), Minecraft installer, Google Chrome, Game Mode, updates without reflashing, and Shimboot Hub, an app that controls all of it.
 
 **Does not work:** built-in speakers (left off on purpose, untested), most big games.
 
@@ -41,6 +41,7 @@ A ready-to-use Linux desktop (Debian 13, KDE Plasma 6) that boots from an SD car
 | `gpu-module/shimboot_sleep.c`, `overlay/etc/udev/rules.d/62-shimboot-sleep.rules`, `overlay/etc/systemd/system/shimboot-sleep-fix.service` | Sleep. Keeps the USB card attached across suspend and disables the EC timeout that woke the machine after about 15 s. USB devices cannot wake it. |
 | `overlay/opt/shimboot-install-files.sh` | Installs all system files; shared by the image build and updates. |
 | `overlay/usr/local/bin/shimboot-update`, `overlay/etc/systemd/user/`, `make-update.sh` | Updates from this repo's GitHub releases, checked daily with a notification; `make-update.sh` packs one. |
+| `overlay/usr/local/bin/shimboot-tablet-mode`, `overlay/etc/xdg/kwinrc` | Tablet mode from the hinge angle (the EC never reports it in recovery boot); keeps the on-screen keyboard ready. |
 | `overlay/usr/local/bin/shimboot-game-mode` | Game Mode: GPU at 1000 MHz, background services paused, Steam minimized; ends at a restart. |
 | `gpu-module/shimboot_audio.c`, `overlay/usr/local/bin/shimboot-audio-fix`, `overlay/usr/share/alsa/ucm2/` | Headphone jack. The shim kernel's DSP driver is too old for the DSP files, so the sound card runs without it. Speakers are left off: ChromeOS's bass filter that protects them is missing. |
 | `overlay/usr/local/bin/shimboot-desktop-icon` | Hub installs call this to put the new app's icon on the desktop. |
@@ -103,6 +104,9 @@ diskutil eject /dev/diskN
 Never let the Chromebook take a ChromeOS update while relying on this (RO-firmware anti-shim patch), and don't pick the `ChromeOS_ROOT-*` entries in the Shimboot menu.
 
 ## Release notes
+
+### v1.0.2
+- Tablet mode: fold the screen and it rotates, the on-screen keyboard opens for touch, and the built-in keyboard and touchpad turn off.
 
 ### v1.0.1
 

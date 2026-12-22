@@ -19,7 +19,7 @@ apt-get install -y --no-install-recommends \
   fonts-noto-color-emoji \
   xdg-utils \
   python3-gi gir1.2-gtk-3.0 python3-psutil mesa-utils \
-  systemd-timesyncd
+  systemd-timesyncd iio-sensor-proxy maliit-keyboard
 apt-get clean
 
 echo "==> [shimboot-custom] system files and services"

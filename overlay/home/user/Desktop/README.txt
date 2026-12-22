@@ -21,6 +21,8 @@ UPDATES AND GAME MODE
 - When a new version is out you get a notification. Install it in Shimboot Hub
   -> System -> Updates. Games, apps and files stay. Restart afterwards.
 - Game Mode (in Shimboot Hub and the app menu) gives games more speed and memory.
+- Tablet mode: fold the screen all the way back. The picture turns with you and
+  tapping a text box opens a keyboard. Ready about 2 minutes after startup.
 
 HELP
 - Create an issue for support or DM me personally:

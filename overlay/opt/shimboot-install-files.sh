@@ -26,7 +26,7 @@ done
 cd /
 
 for unit in systemd-timesyncd sddm shimboot-autogrow shimboot-flathub shimboot-gpu-fix \
-            shimboot-gpu-clock shimboot-audio-fix shimboot-sleep-fix; do
+            shimboot-gpu-clock shimboot-audio-fix shimboot-sleep-fix shimboot-tablet-mode; do
   systemctl enable "$unit.service" 2>&1 | grep -v "^Synchronizing\|^Executing" || true
 done
 systemctl --global enable shimboot-update-check.timer 2>&1 || true
@@ -34,6 +34,13 @@ systemctl --global enable shimboot-update-check.timer 2>&1 || true
 if [ "$UPDATE" = --update ]; then
   systemctl daemon-reload
   udevadm control --reload
+  # new in 1.0.2: screen rotation and the on-screen keyboard
+  if ! dpkg -s iio-sensor-proxy maliit-keyboard >/dev/null 2>&1; then
+    apt-get update -qq || true
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+      iio-sensor-proxy maliit-keyboard || echo "Could not install the tablet mode packages (iio-sensor-proxy, maliit-keyboard)"
+  fi
+  systemctl restart shimboot-tablet-mode.service || true
   sysctl -q -p /etc/sysctl.d/90-shimboot-performance.conf || true
   # pick up a new version of the speed service (it keeps the chosen speed)
   systemctl restart shimboot-gpu-clock.service || true

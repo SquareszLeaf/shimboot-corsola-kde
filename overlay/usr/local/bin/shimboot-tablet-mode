@@ -1,0 +1,129 @@
+#!/usr/bin/python3 -I
+"""Report tablet mode from the hinge angle.
+
+In recovery boot (how Shimboot starts) the EC of the 300e Yoga Gen 4 never sets
+its own tablet switch, even at 360 degrees. This offers a virtual switch, so the
+desktop rotates the screen. libinput only listens to the EC's switch, so the
+built-in keyboard and touchpad are held here while folded; the kernel lets go of
+them if this program stops. The on-screen keyboard needs up to a minute to
+load from an SD card, so it is started after login and stays ready (about 80 MB,
+mostly reclaimable). Game Mode closes it unless the screen is folded.
+"""
+import fcntl
+import glob
+import os
+import re
+import struct
+import subprocess
+import sys
+import time
+
+EV_SYN, EV_SW, SW_TABLET_MODE = 0, 5, 1
+UI_SET_EVBIT, UI_SET_SWBIT = 0x40045564, 0x4004556D
+UI_DEV_SETUP, UI_DEV_CREATE = 0x405C5503, 0x5501
+EVIOCGRAB = 0x40044590
+
+
+def find_angle():
+    for _ in range(30):
+        for path in glob.glob("/sys/bus/iio/devices/iio:device*/in_angl_raw"):
+            with open(os.path.dirname(path) + "/name") as f:
+                if "lid-angle" in f.read():
+                    return path
+        time.sleep(1)
+    return None
+
+
+def builtin_inputs():
+    """The Chromebook's own keyboard and touchpad (not USB or Bluetooth ones)."""
+    with open("/proc/bus/input/devices") as f:
+        for block in f.read().split("\n\n"):
+            event = re.search(r"\bevent\d+\b", block)
+            prop = re.search(r"^B: PROP=(\w+)", block, re.M)
+            touchpad = "Bus=0018" in block and prop and int(prop[1], 16) & 4  # I2C, clickpad
+            if event and (touchpad or 'Name="cros_ec"' in block):
+                yield "/dev/input/" + event[0]
+
+
+def hold(held):
+    for path in builtin_inputs():
+        fd = None
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            fcntl.ioctl(fd, EVIOCGRAB, 1)
+            held.append(fd)
+        except OSError as exc:
+            print(f"could not hold {path}: {exc}", flush=True)
+            if fd is not None:
+                os.close(fd)
+
+
+def release(held):
+    while held:
+        os.close(held.pop())
+
+
+def screen_keyboard(on):
+    """Start or stop the on-screen keyboard in the desktop. False: no desktop yet."""
+    done = False
+    for bus in glob.glob("/run/user/*/bus"):
+        user = os.stat(bus)
+        if user.st_uid < 1000:
+            continue
+        try:
+            done |= subprocess.run(
+                ["gdbus", "call", "--session", "--timeout", "3", "--dest", "org.kde.KWin",
+                 "--object-path", "/VirtualKeyboard", "--method", "org.freedesktop.DBus.Properties.Set",
+                 "org.kde.kwin.VirtualKeyboard", "enabled", f"<{'true' if on else 'false'}>"],
+                env={"PATH": "/usr/bin:/bin", "DBUS_SESSION_BUS_ADDRESS": f"unix:path={bus}"},
+                user=user.st_uid, group=user.st_gid, extra_groups=[], timeout=5,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return done
+
+
+def main():
+    path = find_angle()
+    if not path:
+        print("no hinge sensor here")
+        return 0
+    ui = os.open("/dev/uinput", os.O_WRONLY)
+    fcntl.ioctl(ui, UI_SET_EVBIT, EV_SW)
+    fcntl.ioctl(ui, UI_SET_SWBIT, SW_TABLET_MODE)
+    fcntl.ioctl(ui, UI_DEV_SETUP, struct.pack("<4H80sI", 0x06, 0, 0, 1, b"Shimboot tablet mode switch", 0))
+    fcntl.ioctl(ui, UI_DEV_CREATE)
+    time.sleep(1)
+    tablet = False
+    held = []
+    keyboard = None  # last state the desktop accepted
+    keyboard_at = 60  # seconds since boot: let the desktop load first
+    while True:
+        try:
+            with open(path) as f:
+                angle = int(f.read())
+        except (OSError, ValueError):
+            angle = -1
+        # Over 360 means "cannot tell" (hinge upright); near 0 may really be 360.
+        # Keep the last state for both.
+        want = True if 200 <= angle <= 360 else False if 20 <= angle <= 160 else tablet
+        if want != tablet:
+            tablet = want
+            print(f"{'tablet' if tablet else 'laptop'} ({angle} degrees)", flush=True)
+            release(held)
+            if tablet:
+                hold(held)
+            for event in ((EV_SW, SW_TABLET_MODE, int(tablet)), (EV_SYN, 0, 0)):
+                os.write(ui, struct.pack("@llHHi", 0, 0, *event))
+            keyboard_at = 0
+        want = tablet or not os.path.exists("/run/shimboot-game-mode")
+        now = time.monotonic()
+        if want != keyboard and now >= keyboard_at:
+            if screen_keyboard(want):
+                keyboard = want
+            else:
+                keyboard_at = now + 5
+        time.sleep(0.7)
+
+
+sys.exit(main())
