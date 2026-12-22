@@ -6,7 +6,7 @@ A ready-to-use Linux desktop (Debian 13, KDE Plasma 6) that boots from an SD car
 
 **Does not work:** built-in speakers (left off on purpose, untested), most big games.
 
-There is no image to download here; build it with the steps below. The image logs in by itself as `user` (password `user`) with passwordless sudo, so do not use it for anything sensitive.
+**Download:** the ready-made image (`.img.xz`) is on the [releases page](https://github.com/SquareszLeaf/shimboot-corsola-kde/releases); it needs a 16 GB or bigger card or USB stick, and flashing erases it. You can also build it with the steps below. The image logs in by itself as `user` (password `user`) with passwordless sudo, so do not use it for anything sensitive.
 
 **Support:** create an issue for support or DM me personally.
 

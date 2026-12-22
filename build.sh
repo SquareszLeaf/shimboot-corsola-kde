@@ -108,6 +108,18 @@ echo "$VERSION" > "$ROOTFS/etc/shimboot-custom-version"
 cleanup_chroot
 trap - EXIT
 
+# Nothing from this build machine may end up in a shared image. The IDs are
+# made fresh on each Chromebook's first boot: an empty machine-id means that.
+log "removing logs, package lists and machine IDs"
+for m in "${mounts[@]}"; do
+  mountpoint -q "$ROOTFS/$m" && die "$ROOTFS/$m is still mounted"
+done
+find "$ROOTFS/var/log" -type f -delete
+rm -rf "$ROOTFS"/var/lib/apt/lists/* "$ROOTFS"/var/cache/apt/*.bin "$ROOTFS"/tmp/* "$ROOTFS"/var/tmp/*
+rm -f "$ROOTFS"/var/lib/systemd/random-seed "$ROOTFS"/etc/ssh/ssh_host_* "$ROOTFS"/root/.bash_history
+: > "$ROOTFS/etc/machine-id"
+ln -sf /etc/machine-id "$ROOTFS/var/lib/dbus/machine-id"
+
 # ---------------------------------------------------------------------------
 # 3. Bootloader: auto-boot the single Linux rootfs (zero-key "plug in and it
 #    boots" for friends). Patched copy lives in patches/, applied to the
@@ -145,8 +157,8 @@ sync
 ls -lh "$OUT_IMG"
 
 if [ "${COMPRESS:-1}" = 1 ]; then
-  log "compressing with xz (takes a few minutes)"
-  xz -T0 -3 -f -k "$OUT_IMG"
+  log "compressing with xz (takes a while; -6 stays under GitHub's 2 GB file limit)"
+  xz -T0 -6 -f -k "$OUT_IMG"
   ( cd "$OUT_DIR" && sha256sum "$(basename "$OUT_IMG")" "$(basename "$OUT_IMG").xz" > SHA256SUMS )
   ls -lh "$OUT_IMG.xz"
 fi
