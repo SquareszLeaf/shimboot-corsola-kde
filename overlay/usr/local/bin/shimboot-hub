@@ -1349,7 +1349,49 @@ def main():
                 ),
             ), False, False, 4)
             self.apps_content.pack_start(steam_frame, False, False, 0)
+            self.apps_content.pack_start(self._card_android(), False, False, 0)
             self.apps_content.show_all()
+
+        def _card_android(self):
+            frame, box = make_card("Android apps (experimental)")
+            installed = os.path.exists("/var/lib/waydroid/images/system.img")
+            active = os.path.exists("/sys/class/net/waydroid0")
+            box.pack_start(make_label(
+                "Runs Android in a window, with the F-Droid app store (no Google Play). Downloads about "
+                "1 GB. Uses about 800 MB of memory while it is on, so turn it off when you are done. "
+                "Apps that need Vulkan graphics, and many banking apps, do not work."
+            ), False, False, 0)
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+
+            def add(label, icon, action, title, style=None):
+                row.pack_start(button(label, icon, style, on_click=lambda: self._run_task(
+                    title, ["/usr/local/bin/shimboot-android", action],
+                    on_done=lambda ok: self.refresh_apps(),
+                )), False, False, 0)
+
+            if installed:
+                if active:
+                    add("Turn Android off", "system-shutdown-symbolic", "stop", "Turning Android off")
+                add("Open Android", "media-playback-start-symbolic", "start", "Starting Android", "suggested-action")
+                add("Repair / update", "folder-download-symbolic", "install", "Setting up Android")
+                row.pack_start(button("Remove", "user-trash-symbolic", on_click=self.action_android_remove),
+                               False, False, 0)
+            else:
+                add("Install Android", "folder-download-symbolic", "install", "Setting up Android", "suggested-action")
+            box.pack_start(row, False, False, 4)
+            return frame
+
+        def action_android_remove(self):
+            dlg = Gtk.MessageDialog(
+                transient_for=self, modal=True, message_type=Gtk.MessageType.WARNING,
+                buttons=Gtk.ButtonsType.OK_CANCEL, text="Remove Android?",
+            )
+            dlg.format_secondary_text("This also deletes all Android apps and their data.")
+            resp = dlg.run()
+            dlg.destroy()
+            if resp == Gtk.ResponseType.OK:
+                self._run_task("Removing Android", ["/usr/local/bin/shimboot-android", "remove"],
+                               on_done=lambda ok: self.refresh_apps())
 
         def _run_task(self, title, command, on_done=None):
             return self._show_task(title, command, on_done=on_done)

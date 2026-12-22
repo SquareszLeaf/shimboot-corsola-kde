@@ -1,0 +1,166 @@
+#!/bin/bash
+# Android apps through Waydroid (Shimboot Hub -> Install Apps).
+#   shimboot-android install|start|stop|remove
+#   shimboot-android prepare    root only; runs before each container start
+set -euo pipefail
+KEYRING=/usr/share/keyrings/waydroid.gpg
+KEY_SHA=71fe05d735c812e15fe229bf10106b02b62561be8aa5280d63a58e25a5c0c5e2
+SOURCE=/etc/apt/sources.list.d/waydroid.list
+DROPIN=/etc/systemd/system/waydroid-container.service.d/shimboot.conf
+DATA=/var/lib/waydroid
+FDROID_KEY=37D2C98789D8311948394E3E41E7044E1DBA2E89
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+# waydroid takes over the file it writes to, so always go through a pipe
+android() { sudo -n timeout 25 waydroid shell -- "$@" 2>/dev/null </dev/null | cat; }
+running() { [ -e /sys/class/net/waydroid0 ]; }
+
+prepare() {
+  [ "$(id -u)" = 0 ] || die "prepare needs root"
+  # This kernel does not load these by itself.
+  local m; for m in xt_MASQUERADE veth bridge tun; do modprobe "$m" || true; done
+  # Android's 32-bit parts (sound, web pages) lock up with process IDs over 65535.
+  sysctl -q -w kernel.pid_max=65535
+  # The kernel has no nftables and no CHECKSUM target; the latter must not undo
+  # the whole network setup.
+  sed -i 's/-j CHECKSUM --checksum-fill$/& || true/' /usr/lib/waydroid/data/scripts/waydroid-net.sh || true
+  [ -f $DATA/waydroid.cfg ] || return 0
+  # Waydroid takes the first render device, which is not the GPU here.
+  local d gpu=""
+  for d in /sys/class/drm/renderD*; do
+    [ "$(basename "$(readlink -f "$d/device/driver")")" = panfrost ] && gpu=/dev/dri/$(basename "$d")
+  done
+  python3 -I - "$DATA" "$gpu" <<'PY'
+import configparser, os, sys
+data, gpu = sys.argv[1:]
+props = {"ro.hardware.gralloc": "gbm", "ro.hardware.egl": "mesa", "gralloc.gbm.device": gpu} if gpu else \
+        {"ro.hardware.gralloc": "default", "ro.hardware.egl": "swiftshader"}
+path = data + "/waydroid.cfg"
+cfg = configparser.ConfigParser()
+cfg.read(path)
+for section in ("waydroid", "properties"):
+    if not cfg.has_section(section):
+        cfg.add_section(section)
+cfg["waydroid"].pop("drm_device", None)
+if gpu:
+    cfg["waydroid"]["drm_device"] = gpu
+cfg["properties"].pop("gralloc.gbm.device", None)
+cfg["properties"].update(props)
+with open(path + ".new", "w") as f:
+    cfg.write(f)
+os.replace(path + ".new", path)
+path = data + "/waydroid_base.prop"
+if os.path.exists(path):
+    with open(path) as f:
+        lines = [l for l in f.read().splitlines() if l.split("=")[0] not in {*props, "gralloc.gbm.device"}]
+    with open(path, "w") as f:
+        f.write("\n".join(lines + [f"{k}={v}" for k, v in props.items()]) + "\n")
+# "waydroid init" already listed the wrong device for the container
+path = data + "/lxc/waydroid/config_nodes"
+if os.path.exists(path):
+    with open(path) as f:
+        lines = [l for l in f.read().splitlines() if " dev/dri/" not in l]
+    if gpu:
+        lines.append(f"lxc.mount.entry = {gpu} {gpu[1:]} none bind,create=file,optional 0 0")
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+PY
+  echo "Android graphics: ${gpu:-processor only}"
+}
+
+start() {
+  [ -f $DATA/images/system.img ] || die "Android is not installed"
+  if ! running; then
+    systemctl --user reset-failed shimboot-android.service 2>/dev/null || true
+    systemd-run --user -q --collect --unit=shimboot-android waydroid session start
+  fi
+  echo "Starting Android (about a minute)..."
+  local i
+  for i in $(seq 60); do
+    [ "$(android getprop sys.boot_completed | tr -d '\r')" = 1 ] && { echo "Android is running."; return; }
+    sleep 3
+  done
+  die "Android did not start. Restart the Chromebook and try again."
+}
+
+show() { systemd-run --user -q --collect waydroid show-full-ui; }
+
+stop() {
+  timeout 60 waydroid session stop || true
+  sudo -n systemctl stop waydroid-container.service
+  echo "Android is off."
+}
+
+fdroid() (
+  [ -z "$(android pm path org.fdroid.fdroid)" ] || { echo "F-Droid is already installed."; exit 0; }
+  echo "Installing the F-Droid app store..."
+  tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT; mkdir -m 700 "$tmp/gpg"
+  wget -q -O "$tmp/F-Droid.apk" https://f-droid.org/F-Droid.apk
+  wget -q -O "$tmp/F-Droid.apk.asc" https://f-droid.org/F-Droid.apk.asc
+  wget -q -O "$tmp/key.asc" "https://keys.openpgp.org/vks/v1/by-fingerprint/$FDROID_KEY"
+  gpg --homedir "$tmp/gpg" --batch -q --import "$tmp/key.asc" 2>/dev/null || true
+  gpg --homedir "$tmp/gpg" --batch --status-fd 1 --verify "$tmp/F-Droid.apk.asc" "$tmp/F-Droid.apk" 2>/dev/null \
+    > "$tmp/status" || true
+  grep -q "^\[GNUPG:\] VALIDSIG .*$FDROID_KEY\$" "$tmp/status" || die "F-Droid's signature is not valid, not installing it"
+  timeout 180 waydroid app install "$tmp/F-Droid.apk"
+  for _ in $(seq 20); do [ -n "$(android pm path org.fdroid.fdroid)" ] && exit 0; sleep 3; done
+  die "F-Droid did not install"
+)
+
+install_all() {
+  [ "$(df --output=avail -k / | tail -1)" -gt 6000000 ] || die "Android needs 6 GB of free space"
+  local tmp; tmp=$(mktemp)
+  wget -q -O "$tmp" https://repo.waydro.id/waydroid.gpg || die "no internet?"
+  echo "$KEY_SHA  $tmp" | sha256sum -c --quiet || { rm -f "$tmp"; die "Waydroid's signing key has changed, not installing"; }
+  sudo -n install -m 0644 -o root -g root "$tmp" $KEYRING; rm -f "$tmp"
+  echo "deb [signed-by=$KEYRING] https://repo.waydro.id/ trixie main" | sudo -n tee $SOURCE >/dev/null
+  sudo -n mkdir -p "$(dirname $DROPIN)"
+  printf '[Unit]\nAfter=shimboot-gpu-fix.service\n\n[Service]\nExecStartPre=/usr/local/bin/shimboot-android prepare\n' \
+    | sudo -n tee $DROPIN >/dev/null
+  sudo -n apt-get update
+  sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends waydroid iptables dnsmasq-base gpg
+  sudo -n update-alternatives --set iptables /usr/sbin/iptables-legacy
+  sudo -n update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy
+  sudo -n systemctl disable --now lxc-net.service lxc.service 2>/dev/null || true
+  sudo -n systemctl reset-failed lxc-net.service 2>/dev/null || true
+  # D-Bus starts it when Android is opened; no memory used before that
+  sudo -n systemctl disable waydroid-container.service 2>/dev/null || true
+  sudo -n systemctl daemon-reload
+  if running; then timeout 60 waydroid session stop || true; fi
+  sudo -n systemctl restart waydroid-container.service
+
+  local action=init try ok=""
+  [ -f $DATA/images/system.img ] && [ -f $DATA/images/vendor.img ] && action=upgrade
+  echo "Downloading Android (about 1 GB). This takes several minutes..."
+  for try in 1 2 3; do
+    # a damaged download fails Waydroid's own checksum; try again
+    if sudo -n waydroid $action 2>&1 | tr '\r' '\n' | { grep --line-buffered -v '^\[Downloading' || true; }; then ok=1; break; fi
+    echo "Download failed, trying again ($try)"
+  done
+  [ -n "$ok" ] || die "Android could not be downloaded"
+  sudo -n systemctl restart waydroid-container.service
+  start
+  fdroid
+  shimboot-desktop-icon Waydroid || true
+  show
+  echo; echo "Done. Get apps from F-Droid. Turn Android off in Shimboot Hub to free its memory."
+}
+
+remove() {
+  stop || true
+  sudo -n env DEBIAN_FRONTEND=noninteractive apt-get purge -y waydroid
+  sudo -n rm -rf $DATA "$HOME/.local/share/waydroid" $SOURCE $KEYRING "$(dirname $DROPIN)"
+  rm -f "$HOME"/.local/share/applications/waydroid.*.desktop "$HOME"/.local/share/applications/Waydroid.desktop \
+    "$HOME"/Desktop/Waydroid.desktop
+  sudo -n systemctl daemon-reload
+  echo "Android and its apps are removed."
+}
+
+case "${1:-}" in
+  install) install_all ;;
+  start) start; show ;;
+  stop) stop ;;
+  remove) remove ;;
+  prepare) prepare ;;
+  *) echo "usage: shimboot-android install|start|stop|remove"; exit 2 ;;
+esac

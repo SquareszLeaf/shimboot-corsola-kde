@@ -23,6 +23,8 @@ UPDATES AND GAME MODE
 - Game Mode (in Shimboot Hub and the app menu) gives games more speed and memory.
 - Tablet mode: fold the screen all the way back. The picture turns with you and
   tapping a text box opens a keyboard. Ready about 2 minutes after startup.
+- Android apps: Shimboot Hub -> Install Apps -> Install Android. Get apps from
+  F-Droid. Turn Android off in the Hub when you are done; it uses 800 MB of memory.
 
 HELP
 - Create an issue for support or DM me personally:
