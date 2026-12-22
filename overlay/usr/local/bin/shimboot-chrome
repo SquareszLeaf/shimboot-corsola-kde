@@ -1,0 +1,18 @@
+#!/bin/bash
+# Install Google Chrome for ARM64 (Shimboot Hub -> Install Apps).
+set -eu
+URL=https://dl.google.com/linux/direct/google-chrome-stable_current_arm64.deb
+tmp=$(mktemp -d); chmod 755 "$tmp"; trap 'rm -rf "$tmp"' EXIT
+echo "Downloading Chrome (about 140 MB)..."
+python3 -I -c 'import sys, urllib.request; urllib.request.urlretrieve(*sys.argv[1:])' "$URL" "$tmp/chrome.deb"
+sudo -n apt-get update
+# Google's package adds its own update source, so apt keeps Chrome current.
+sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y "$tmp/chrome.deb"
+# There is no keyring here, and without this flag Chrome waits for one forever
+# and never loads a page. /usr/local wins over /usr/share, so updates keep it.
+sed -E 's#^Exec=/usr/bin/google-chrome-stable#& --password-store=basic --no-first-run --ozone-platform-hint=auto#' \
+  /usr/share/applications/google-chrome.desktop > "$tmp/google-chrome.desktop"
+grep -q -- --password-store=basic "$tmp/google-chrome.desktop"
+sudo -n install -D -m 0644 "$tmp/google-chrome.desktop" /usr/local/share/applications/google-chrome.desktop
+shimboot-desktop-icon google-chrome
+echo "Done."

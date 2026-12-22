@@ -1,0 +1,1669 @@
+#!/usr/bin/env python3
+"""Shimboot Hub - system information, app installer and settings for Shimboot.
+
+Runs as the normal desktop user. Privileged operations use the passwordless sudo
+rule installed for the "user" account (or polkit/sudo prompt if absent).
+"""
+import os
+import re
+import sys
+import time
+import glob
+import json
+import shutil
+import signal
+import socket
+import datetime
+import subprocess
+import threading
+from pathlib import Path
+
+APP_NAME = "Shimboot Hub"
+MAC_CONF = "/etc/NetworkManager/conf.d/90-shimboot-mac.conf"
+GPU_MARKER = "/etc/shimboot-gpu-fix.enabled"
+GPU_LOG = "/run/shimboot-gpu-fix.log"
+GPU_MHZ_CONF = "/etc/shimboot-gpu-mhz"
+GPU_SPEEDS = [
+    ("299", "299 MHz - slowest, coolest"),
+    ("484", "484 MHz - cool and quiet on battery"),
+    ("690", "690 MHz - balanced"),
+    ("850", "850 MHz - recommended"),
+    ("1000", "1000 MHz - fastest (chip maximum), warmer, more battery"),
+]
+DESKTOP_DIR = os.path.join(os.path.expanduser("~"), "Desktop")
+
+APT_APPS = [
+    ("google-chrome-stable", "Google Chrome", "Google's official browser (Chromium is already installed)"),
+    ("vlc", "VLC media player", "Plays almost any video or audio file"),
+    ("libreoffice", "LibreOffice", "Writer, Calc, Impress office suite"),
+    ("firefox-esr", "Firefox ESR", "Alternative web browser"),
+    ("thunderbird", "Thunderbird", "Email client"),
+    ("gimp", "GIMP", "Image editor (already installed)"),
+    ("krita", "Krita", "Digital painting and drawing"),
+    ("inkscape", "Inkscape", "Vector graphics editor"),
+    ("audacity", "Audacity", "Audio recording and editing"),
+    ("obs-studio", "OBS Studio", "Screen recording and streaming"),
+    ("transmission-gtk", "Transmission", "BitTorrent downloads"),
+    ("qbittorrent", "qBittorrent", "BitTorrent client"),
+    ("mpv", "mpv", "Lightweight video player"),
+    ("gparted", "GParted", "Disk partition editor"),
+]
+
+SPEED_MAP = {
+    "DS": "12.5 MB/s max",
+    "HS": "25 MB/s max",
+    "SDR12": "12.5 MB/s max",
+    "SDR25": "25 MB/s max",
+    "DDR50": "50 MB/s max",
+    "SDR50": "50 MB/s max",
+    "SDR104": "104 MB/s max",
+    "HS200": "200 MB/s max",
+    "HS400": "400 MB/s max",
+}
+
+MAC_MODES = {
+    "stable": "Stable random per Wi-Fi network (recommended)",
+    "random": "New random MAC every connection",
+    "permanent": "Hardware MAC (no randomization)",
+}
+
+
+# ---------------------------------------------------------------------------
+# helper functions (safe to use without a display)
+# ---------------------------------------------------------------------------
+def run(cmd, timeout=10, root=False, input_text=None):
+    """Run a command, return (returncode, stdout, stderr/error)."""
+    argv = list(cmd)
+    if root and os.geteuid() != 0:
+        argv = ["sudo", "-n"] + argv
+    try:
+        p = subprocess.run(
+            argv,
+            input=input_text,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            errors="replace",
+        )
+        return p.returncode, p.stdout, p.stderr
+    except Exception as exc:
+        return 127, "", str(exc)
+
+
+def out(cmd, timeout=10, root=False):
+    rc, so, se = run(cmd, timeout=timeout, root=root)
+    return so.strip() if rc == 0 else ""
+
+
+def read_text(path, default=""):
+    try:
+        with open(path, "r", errors="replace") as f:
+            return f.read().strip()
+    except Exception:
+        return default
+
+
+def read_root(path, default=""):
+    rc, so, se = run(["cat", path], timeout=4, root=True)
+    return so.strip() if rc == 0 else default
+
+
+def read_nul(path):
+    try:
+        return open(path, "rb").read().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+    except Exception:
+        return ""
+
+
+def human_size(n):
+    n = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
+        n /= 1024.0
+
+
+def pk_installed(pkg):
+    rc, so, se = run(["dpkg-query", "-W", "-f=${Status}", pkg], timeout=4)
+    return rc == 0 and "install ok installed" in so
+
+
+def get_os_pretty():
+    txt = read_text("/etc/os-release")
+    m = re.search(r'^PRETTY_NAME="?([^"\n]+)"?', txt, re.M)
+    return m.group(1) if m else "Linux"
+
+
+def get_memory():
+    try:
+        import psutil
+
+        vm = psutil.virtual_memory()
+        sw = psutil.swap_memory()
+        return {
+            "total": vm.total,
+            "used": vm.used,
+            "avail": vm.available,
+            "percent": vm.percent,
+            "swap_total": sw.total,
+            "swap_used": sw.used,
+        }
+    except Exception:
+        vals = {}
+        for line in read_text("/proc/meminfo").splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                vals[parts[0].rstrip(":")] = int(parts[1]) * 1024
+        total = vals.get("MemTotal", 0)
+        avail = vals.get("MemAvailable", 0)
+        return {
+            "total": total,
+            "used": total - avail,
+            "avail": avail,
+            "percent": (100.0 * (total - avail) / total) if total else 0,
+            "swap_total": vals.get("SwapTotal", 0),
+            "swap_used": vals.get("SwapTotal", 0) - vals.get("SwapFree", 0),
+        }
+
+
+def get_uptime():
+    secs = int(float(read_text("/proc/uptime", "0").split()[0] or 0))
+    d, rem = divmod(secs, 86400)
+    h, rem = divmod(rem, 3600)
+    m = rem // 60
+    parts = []
+    if d:
+        parts.append(f"{d}d")
+    if h:
+        parts.append(f"{h}h")
+    parts.append(f"{m}m")
+    return " ".join(parts)
+
+
+def get_mac_mode():
+    txt = read_text(MAC_CONF)
+    m = re.search(r"^\s*wifi\.cloned-mac-address\s*=\s*(\S+)", txt, re.M)
+    srm = re.search(r"^\s*wifi\.scan-rand-mac-address\s*=\s*(\S+)", txt, re.M)
+    mode = (m.group(1) if m else "stable").strip()
+    if mode in ("preserve", "permanent"):
+        mode = "permanent"
+    elif mode not in ("stable", "random"):
+        mode = "stable"
+    scan = (srm.group(1) if srm else ("no" if mode == "permanent" else "yes")).strip()
+    return mode, scan
+
+
+def get_gpu_info():
+    info = {
+        "bound": [],
+        "drm": [],
+        "renderer": "unknown",
+        "mesa": "unknown",
+        "panfrost_dir": os.path.isdir("/sys/bus/platform/drivers/panfrost"),
+        "mali_dir": os.path.isdir("/sys/bus/platform/drivers/mali"),
+        "accelerated": False,
+        "status": "Unknown",
+    }
+    for drv in ("panfrost", "mali", "mali_kbase"):
+        d = f"/sys/bus/platform/drivers/{drv}"
+        if not os.path.isdir(d):
+            continue
+        try:
+            for e in sorted(os.listdir(d)):
+                p = os.path.join(d, e)
+                if os.path.islink(p):
+                    info["bound"].append((drv, e))
+        except Exception:
+            pass
+
+    for card in sorted(glob.glob("/sys/class/drm/card[0-9]*")):
+        try:
+            drv = os.path.basename(os.path.realpath(os.path.join(card, "device", "driver")))
+            info["drm"].append(f"{os.path.basename(card)}: {drv}")
+        except Exception:
+            pass
+
+    info["mesa"] = out(["dpkg-query", "-W", "-f=${Version}", "libgl1-mesa-dri"], timeout=4) or "unknown"
+
+    rc, so, se = run(["eglinfo"], timeout=8)
+    text = (so or "") + "\n" + (se or "")
+    renderers = []
+    for line in text.splitlines():
+        if re.search(r"renderer\s*:", line, re.I):
+            val = line.split(":", 1)[1].strip()
+            if val and val not in renderers:
+                renderers.append(val)
+    if renderers:
+        # Prefer the OpenGL ES renderer line (first renderer in typical output).
+        info["renderer"] = renderers[0]
+        if len(renderers) > 1:
+            info["renderers"] = renderers
+    low = info["renderer"].lower()
+    software = any(x in low for x in ("llvmpipe", "softpipe", "swiftshader", "software"))
+    hw = any(x in low for x in ("panfrost", "mali", "powervr", "adreno", "etnaviv", "v3d", "vc4", "iris", "radeonsi"))
+    pan = any(d == "panfrost" for d, _ in info["bound"])
+    mali = any(d in ("mali", "mali_kbase") for d, _ in info["bound"])
+    info["accelerated"] = bool(hw and not software)
+    if info["accelerated"]:
+        info["status"] = "GPU acceleration active"
+    elif pan:
+        info["status"] = "Panfrost driver bound, but renderer still software (log out/in or reboot)"
+    elif mali:
+        info["status"] = "mali driver bound (no userspace) - Panfrost not active"
+    elif software or renderers:
+        info["status"] = "Software rendering (llvmpipe) - no GPU driver bound"
+    else:
+        info["status"] = "No GPU acceleration detected"
+    return info
+
+
+def get_storage_info():
+    info = {
+        "root_src": "",
+        "fs": "",
+        "total": 0,
+        "used": 0,
+        "free": 0,
+        "percent": 0,
+        "disk": "",
+        "disk_size": "",
+        "bus": "unknown",
+        "bus_detail": "",
+        "card_name": "",
+        "card_type": "",
+        "card_serial": "",
+        "card_date": "",
+        "timing": "",
+        "timing_detail": "",
+        "clock": "",
+        "width": "",
+        "voltage": "",
+        "usb_speed": "",
+        "autogrow_done": os.path.exists("/var/lib/shimboot-autogrow.done"),
+    }
+    try:
+        import psutil
+
+        du = psutil.disk_usage("/")
+        info.update(total=du.total, used=du.used, free=du.free, percent=du.percent)
+    except Exception:
+        rc, so, se = run(["df", "-B1", "--output=size,used,avail,pcent", "/"], timeout=4)
+        lines = so.strip().splitlines()
+        if len(lines) >= 2:
+            parts = lines[-1].split()
+            if len(parts) >= 4:
+                info.update(
+                    total=int(parts[0]),
+                    used=int(parts[1]),
+                    free=int(parts[2]),
+                    percent=float(parts[3].rstrip("%")),
+                )
+
+    src = out(["findmnt", "-no", "SOURCE", "/"], timeout=4) or read_text("/proc/mounts").split()[0]
+    info["root_src"] = src
+    info["fs"] = out(["findmnt", "-no", "FSTYPE", "/"], timeout=4)
+    disk = ""
+    if src.startswith("/dev/"):
+        disk = out(["lsblk", "-no", "PKNAME", src], timeout=4).splitlines()[0].strip()
+        if not disk:
+            base = os.path.basename(src)
+            m = re.match(r"^(mmcblk\d+|sd[a-z]+|nvme\d+n\d+)p?\d+$", base)
+            disk = m.group(1) if m else base
+    info["disk"] = disk
+    if disk:
+        try:
+            sectors = int(read_text(f"/sys/class/block/{disk}/size", "0") or 0)
+            info["disk_size"] = human_size(sectors * 512)
+        except Exception:
+            pass
+        lsblk_line = out(["lsblk", "-dno", "NAME,SIZE,MODEL,TRAN,RM,ROTA"], timeout=4)
+        for line in lsblk_line.splitlines():
+            if line.split() and line.split()[0] == disk:
+                info["lsblk"] = line.strip()
+                break
+
+        real = os.path.realpath(f"/sys/class/block/{disk}")
+        if disk.startswith("mmcblk"):
+            info["bus"] = "SD card (internal SD reader)"
+            # Card identity: immediate parent of block dir is the mmc device.
+            devdir = os.path.dirname(real)
+            info["card_name"] = read_text(os.path.join(devdir, "name"))
+            info["card_type"] = read_text(os.path.join(devdir, "type"))
+            info["card_serial"] = read_text(os.path.join(devdir, "serial"))
+            date_raw = read_text(os.path.join(devdir, "date"))
+            if date_raw:
+                info["card_date"] = date_raw
+            m = re.search(r"/mmc_host/(mmc\d+)/", real)
+            host = m.group(1) if m else "mmc0"
+            ios_path = f"/sys/kernel/debug/{host}/ios"
+            ios = ""
+            if os.path.isdir("/sys/kernel/debug"):
+                if not os.path.exists(ios_path):
+                    run(["mount", "-t", "debugfs", "debugfs", "/sys/kernel/debug"], timeout=4, root=True)
+                ios = read_text(ios_path)
+                if not ios:
+                    ios = read_root(ios_path)
+            if ios:
+                for line in ios.splitlines():
+                    if line.startswith("clock:"):
+                        info["clock"] = line.split(":", 1)[1].strip()
+                    elif line.startswith("bus width:"):
+                        info["width"] = line.split(":", 1)[1].strip()
+                    elif line.startswith("timing spec:"):
+                        info["timing"] = line.split(":", 1)[1].strip()
+                    elif line.startswith("signal voltage:"):
+                        info["voltage"] = line.split(":", 1)[1].strip()
+                if info["timing"]:
+                    m2 = re.search(r"\(([^)]+)\)", info["timing"])
+                    key = m2.group(1) if m2 else ""
+                    info["timing_detail"] = f"{info['timing']}" + (
+                        f" — up to {SPEED_MAP[key]}" if key in SPEED_MAP else ""
+                    )
+                    # also fill full string as timing_detail if no map
+                    info["timing"] = key or info["timing"]
+            info["bus_detail"] = (
+                f"Card: {info['card_type'] or 'SD'} {info['card_name'] or ''}".strip()
+                + (f", serial {info['card_serial']}" if info["card_serial"] else "")
+                + (f", manufactured {info['card_date']}" if info["card_date"] else "")
+                + (f"; bus mode: {info['timing_detail']}" if info["timing_detail"] else "")
+                + (f"; clock {info['clock']}" if info["clock"] else "")
+                + (f"; {info['width']}" if info["width"] else "")
+            )
+        elif disk.startswith("sd"):
+            info["bus"] = "USB storage"
+            # Walk up sysfs path looking for a USB device speed file.
+            p = Path(real)
+            speed = product = manufacturer = ""
+            for parent in [p] + list(p.parents):
+                if (parent / "speed").is_file():
+                    speed = read_text(str(parent / "speed"), "")
+                    product = read_text(str(parent / "product"), "")
+                    manufacturer = read_text(str(parent / "manufacturer"), "")
+                    if speed:
+                        break
+            if speed:
+                try:
+                    sp = float(speed)
+                    if sp >= 20000:
+                        cls = "USB 3.2 Gen 2x2 (20 Gbps)"
+                    elif sp >= 10000:
+                        cls = "USB 3.2 Gen 2 (10 Gbps)"
+                    elif sp >= 5000:
+                        cls = "USB 3.0 / USB 3.1 Gen 1 (5 Gbps)"
+                    elif sp >= 480:
+                        cls = "USB 2.0 (480 Mbps)"
+                    else:
+                        cls = f"USB ({speed} Mbps)"
+                except Exception:
+                    cls = f"USB {speed} Mbps"
+                info["usb_speed"] = speed
+                info["bus"] = cls
+                info["bus_detail"] = f"{cls}" + (
+                    f" — {manufacturer} {product}".strip() if (manufacturer or product) else ""
+                )
+            else:
+                info["bus_detail"] = "USB device (speed not readable)"
+        elif disk.startswith("nvme") or disk.startswith("vd"):
+            info["bus"] = "Internal eMMC/NVMe/virtual disk"
+    return info
+
+
+def get_battery_info():
+    info = {
+        "present": False,
+        "status": "",
+        "capacity": "",
+        "power_w": None,
+        "voltage": None,
+        "current": None,
+        "cycle_count": "",
+        "online": [],
+        "health": "",
+        "raw": "",
+    }
+    for ps in sorted(glob.glob("/sys/class/power_supply/*")):
+        name = os.path.basename(ps)
+        ptype = read_text(ps + "/type")
+        online = read_text(ps + "/online")
+        if ptype in ("Mains", "USB", "USB_C", "USB_DCP", "USB_CDP", "USB_ACA") or online in ("0", "1"):
+            if ptype != "Battery":
+                if online == "1":
+                    info["online"].append(name)
+        if ptype != "Battery":
+            continue
+        info["present"] = True
+        info["status"] = read_text(ps + "/status")
+        info["capacity"] = read_text(ps + "/capacity")
+        info["cycle_count"] = read_text(ps + "/cycle_count")
+        info["raw"] = name
+        pnow = read_text(ps + "/power_now")
+        vnow = read_text(ps + "/voltage_now")
+        cnow = read_text(ps + "/current_now")
+        try:
+            if pnow:
+                info["power_w"] = abs(float(pnow)) / 1e6
+            elif vnow and cnow:
+                info["power_w"] = abs(float(vnow) * float(cnow)) / 1e12
+        except Exception:
+            pass
+        try:
+            if vnow:
+                info["voltage"] = float(vnow) / 1e6
+        except Exception:
+            pass
+        try:
+            if cnow:
+                info["current"] = abs(float(cnow)) / 1e6
+        except Exception:
+            pass
+        try:
+            full = read_text(ps + "/energy_full")
+            design = read_text(ps + "/energy_full_design")
+            if full and design and float(design) > 0:
+                info["health"] = f"{100.0 * float(full) / float(design):.0f}%"
+        except Exception:
+            pass
+    return info
+
+
+def get_wifi_info():
+    info = {"iface": "", "mac": "", "state": "", "connection": "", "ssid": "", "mode": "", "scan_rand": ""}
+    mode, scan = get_mac_mode()
+    info["mode"] = mode
+    info["scan_rand"] = scan
+    devices = out(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device"], timeout=5)
+    for line in devices.splitlines():
+        parts = line.split(":", 3)
+        if len(parts) >= 4 and parts[1] == "wifi":
+            info["iface"] = parts[0]
+            info["state"] = parts[2]
+            info["connection"] = parts[3]
+            break
+    if not info["iface"]:
+        for net in sorted(glob.glob("/sys/class/net/*")):
+            if os.path.isdir(net + "/wireless"):
+                info["iface"] = os.path.basename(net)
+                break
+    if info["iface"]:
+        info["mac"] = read_text(f"/sys/class/net/{info['iface']}/address")
+    if not info["state"] and info["iface"]:
+        info["state"] = read_text(f"/sys/class/net/{info['iface']}/operstate")
+    try:
+        rc, so, se = run(["nmcli", "-t", "-f", "ACTIVE,SSID", "dev", "wifi"], timeout=6)
+        for line in so.splitlines():
+            if line.startswith("yes:"):
+                info["ssid"] = line.split(":", 1)[1]
+                break
+    except Exception:
+        pass
+    return info
+
+
+def get_gpu_live():
+    """Actual GPU speed and temperature, as (text, slowed_down_by_heat)."""
+    def read(path):
+        try:
+            with open(path) as f:
+                return f.read().strip()
+        except OSError:
+            return ""
+
+    mhz = read("/sys/module/shimboot_gpuclk/parameters/mhz")
+    if not mhz.isdigit():
+        return "speed control is not loaded", False
+    temp = ""
+    for zone in glob.glob("/sys/class/thermal/thermal_zone*"):
+        if read(zone + "/type") == "mfg":
+            value = read(zone + "/temp")
+            temp = f", {int(value) // 1000} °C" if value.isdigit() else ""
+    want = read(GPU_MHZ_CONF)
+    # the clock reads up to 1 MHz low
+    slowed = want.isdigit() and int(want) > 586 and abs(int(mhz) - 586) <= 1
+    return f"{int(mhz)} MHz{temp}", slowed
+
+
+def get_gpu_fix_log():
+    return read_text(GPU_LOG, "")
+
+
+def collect_diagnostics():
+    rc, so, se = run(["shimboot-diag"], timeout=90)
+    if rc == 0 and so.strip():
+        return so
+    return f"shimboot-diag failed (rc={rc}):\n{se}\n"
+
+
+# ---------------------------------------------------------------------------
+# GTK UI
+# ---------------------------------------------------------------------------
+def main():
+    if "--diag" in sys.argv:
+        sys.stdout.write(collect_diagnostics())
+        return 0
+
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk, GLib, Gdk, Pango
+
+    def esc(s):
+        return GLib.markup_escape_text(str(s))
+
+    def clear_box(box):
+        for child in box.get_children():
+            box.remove(child)
+            child.destroy()
+
+    def make_label(text="", xalign=0.0, wrap=True, selectable=False, css=None):
+        lbl = Gtk.Label()
+        lbl.set_text(text)
+        lbl.set_xalign(xalign)
+        lbl.set_line_wrap(wrap)
+        lbl.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        lbl.set_selectable(selectable)
+        if css:
+            lbl.get_style_context().add_class(css)
+        return lbl
+
+    def make_markup(markup, xalign=0.0, wrap=True, css=None, selectable=False):
+        lbl = Gtk.Label()
+        lbl.set_markup(markup)
+        lbl.set_xalign(xalign)
+        lbl.set_line_wrap(wrap)
+        lbl.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        lbl.set_selectable(selectable)
+        if css:
+            lbl.get_style_context().add_class(css)
+        return lbl
+
+    def make_card(title):
+        frame = Gtk.Frame()
+        frame.set_shadow_type(Gtk.ShadowType.IN)
+        frame.set_margin_start(4)
+        frame.set_margin_end(4)
+        frame.set_margin_top(4)
+        frame.set_margin_bottom(10)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+        box.set_border_width(12)
+        if title:
+            lbl = make_markup(f"<b>{esc(title)}</b>")
+            box.pack_start(lbl, False, False, 0)
+        frame.add(box)
+        return frame, box
+
+    def add_kv(grid, row, key, value, value_css=None, value_markup=False, selectable=True):
+        k = make_markup(f"<span foreground='#666666'>{esc(key)}</span>", wrap=False)
+        k.set_size_request(150, -1)
+        k.set_valign(Gtk.Align.START)
+        if value_markup:
+            v = make_markup(value, selectable=selectable)
+        else:
+            v = make_label(str(value), selectable=selectable)
+        if value_css:
+            v.get_style_context().add_class(value_css)
+        v.set_hexpand(True)
+        grid.attach(k, 0, row, 1, 1)
+        grid.attach(v, 1, row, 1, 1)
+        return row + 1
+
+    def make_grid():
+        g = Gtk.Grid()
+        g.set_column_spacing(16)
+        g.set_row_spacing(6)
+        g.set_hexpand(True)
+        return g
+
+    def button(label, icon=None, css=None, on_click=None):
+        b = Gtk.Button()
+        if icon:
+            b.set_image(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.BUTTON))
+            b.set_always_show_image(True)
+        b.set_label(label)
+        if css:
+            b.get_style_context().add_class(css)
+        if on_click:
+            b.connect("clicked", lambda *a: on_click())
+        return b
+
+    class TaskDialog(Gtk.Dialog):
+        def __init__(self, parent, title, command, on_done=None):
+            super().__init__(title=title, transient_for=parent, modal=False)
+            self.parent_window = parent
+            self._orig_title = title
+            self.command = command
+            self.on_done = on_done
+            self.running = True
+            self.set_default_size(760, 460)
+            self.set_deletable(False)
+            area = self.get_content_area()
+            area.set_spacing(8)
+            area.set_border_width(12)
+            self.head = make_label(title)
+            self.head.get_style_context().add_class("card-title")
+            area.pack_start(self.head, False, False, 0)
+            self.progress = Gtk.ProgressBar()
+            self.progress.set_pulse_step(0.08)
+            area.pack_start(self.progress, False, False, 0)
+            sw = Gtk.ScrolledWindow()
+            sw.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+            sw.set_vexpand(True)
+            sw.set_hexpand(True)
+            self.view = Gtk.TextView()
+            self.view.set_editable(False)
+            self.view.set_cursor_visible(False)
+            self.view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+            self.view.get_style_context().add_class("mono")
+            self.buf = self.view.get_buffer()
+            sw.add(self.view)
+            area.pack_start(sw, True, True, 0)
+            self.close_btn = self.add_button("Close", Gtk.ResponseType.CLOSE)
+            self.close_btn.set_sensitive(False)
+            self.connect("response", self._on_response)
+            self.connect("delete-event", self._on_delete)
+            self._pulse_id = GLib.timeout_add(120, self._pulse)
+            self.show_all()
+            self._start()
+
+        def _pulse(self):
+            if self.running:
+                self.progress.pulse()
+                return True
+            return False
+
+        def _on_delete(self, *a):
+            return self.running
+
+        def _on_response(self, *a):
+            if not self.running:
+                self.destroy()
+
+        def append(self, text):
+            try:
+                end = self.buf.get_end_iter()
+                self.buf.insert(end, text)
+                self.buf.place_cursor(self.buf.get_end_iter())
+                self.view.scroll_mark_onscreen(self.buf.get_insert())
+            except Exception:
+                pass
+
+        def _start(self):
+            def worker():
+                tail = []
+                try:
+                    proc = subprocess.Popen(
+                        self.command,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        stdin=subprocess.DEVNULL,
+                        text=True,
+                        errors="replace",
+                        bufsize=1,
+                    )
+                    assert proc.stdout is not None
+                    for line in proc.stdout:
+                        line = line.rstrip("\n")
+                        tail.append(line)
+                        if len(tail) > 300:
+                            tail = tail[-300:]
+                        GLib.idle_add(self.append, line + "\n")
+                    rc = proc.wait()
+                except Exception as exc:
+                    GLib.idle_add(self.append, f"\nERROR: {exc}\n")
+                    rc = 127
+                GLib.idle_add(self._finish, rc, "\n".join(tail[-12:]))
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def _finish(self, rc, tail):
+            self.running = False
+            self.set_deletable(True)
+            if rc == 0:
+                self.progress.set_fraction(1.0)
+                self.head.set_markup(f"<b>Done: {esc(self._orig_title)}</b>")
+                self.append("\n--- finished successfully ---\n")
+            else:
+                self.progress.set_fraction(0.0)
+                self.head.set_markup(
+                    f"<b><span foreground='#c01c28'>Failed (exit {rc}): {esc(self._orig_title)}</span></b>"
+                )
+                self.append(f"\n--- failed with exit code {rc} ---\n")
+            self.close_btn.set_sensitive(True)
+            self.close_btn.grab_focus()
+            if self.on_done:
+                self.on_done(rc == 0)
+            return False
+
+    class HubWindow(Gtk.Window):
+        def __init__(self):
+            super().__init__(title=APP_NAME)
+            self.set_icon_name("utilities-system-monitor")
+            self.set_default_size(1040, 760)
+            self.set_size_request(760, 520)
+            self.gpu_info = {}
+            self.storage_info = {}
+            self.mac_radio_buttons = {}
+            self.diag_loaded = False
+            self.diag_text = ""
+            self._dialogs = []
+
+            root = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+            self.add(root)
+
+            # sidebar
+            sidebar_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            sidebar_box.set_size_request(195, -1)
+            sidebar_box.set_border_width(10)
+            sidebar_box.get_style_context().add_class("sidebar")
+            brand = make_markup("<b>Shimboot Hub</b>")
+            brand.get_style_context().add_class("title")
+            sidebar_box.pack_start(brand, False, False, 0)
+            sub = make_markup("<span foreground='#777777'>This Chromebook's Linux</span>")
+            sidebar_box.pack_start(sub, False, False, 6)
+
+            self.stack = Gtk.Stack()
+            self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+            self.stack.set_transition_duration(120)
+            self.stack.set_hexpand(True)
+            self.stack.set_vexpand(True)
+            sidebar = Gtk.StackSidebar()
+            sidebar.set_stack(self.stack)
+            sidebar.set_size_request(175, -1)
+            sidebar.get_style_context().add_class("sidebar")
+            sidebar_box.pack_start(sidebar, True, True, 0)
+            root.pack_start(sidebar_box, False, False, 0)
+
+            sep = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
+            root.pack_start(sep, False, False, 0)
+
+            # pages
+            self.system_page = self._make_system_page()
+            self.apps_page = self._make_apps_page()
+            self.settings_page = self._make_settings_page()
+            self.diag_page = self._make_diag_page()
+            for page, name, title in (
+                (self.system_page, "system", "System"),
+                (self.apps_page, "apps", "Install Apps"),
+                (self.settings_page, "settings", "Settings"),
+                (self.diag_page, "diag", "Diagnostics"),
+            ):
+                page.show_all()
+                self.stack.add_titled(page, name, title)
+
+            root.pack_start(self.stack, True, True, 0)
+
+            self.statusbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            # (kept separately for simplicity; reused as a label at bottom of each page? no)
+
+            self.stack.connect("notify::visible-child", self._on_page_change)
+            self.refresh_system()
+            self.refresh_apps()
+            self.refresh_settings_current()
+            self.connect("destroy", Gtk.main_quit)
+            self.show_all()
+
+        # ----- common helpers -----
+        def set_busy(self, message):
+            try:
+                self.set_title(f"{APP_NAME} — {message}")
+            except Exception:
+                pass
+
+        def clear_busy(self):
+            try:
+                self.set_title(APP_NAME)
+            except Exception:
+                pass
+
+        def _make_page(self, title, subtitle, header_buttons=None):
+            page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            page.set_border_width(0)
+            header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            header.set_border_width(14)
+            left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            t = make_markup(f"<b>{esc(title)}</b>")
+            t.get_style_context().add_class("title")
+            left.pack_start(t, False, False, 0)
+            s = make_markup(f"<span foreground='#777777'>{esc(subtitle)}</span>")
+            left.pack_start(s, False, False, 0)
+            header.pack_start(left, True, True, 0)
+            if header_buttons:
+                for b in header_buttons:
+                    header.pack_end(b, False, False, 0)
+            page.pack_start(header, False, False, 0)
+            sw = Gtk.ScrolledWindow()
+            sw.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+            sw.set_vexpand(True)
+            sw.set_hexpand(True)
+            content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            content.set_border_width(10)
+            sw.add(content)
+            page.pack_start(sw, True, True, 0)
+            return page, content
+
+        # ----- system page -----
+        def _make_system_page(self):
+            refresh_btn = button("Refresh", "view-refresh-symbolic", on_click=self.refresh_system)
+            page, self.system_content = self._make_page(
+                "System overview",
+                "Hardware, GPU, storage, battery and Wi-Fi on this Shimboot system",
+                [refresh_btn],
+            )
+            return page
+
+        def refresh_system(self):
+            clear_box(self.system_content)
+            self.system_content.pack_start(self._card_update(), False, False, 0)
+            self.system_content.pack_start(self._card_game_mode(), False, False, 0)
+            self.system_content.pack_start(self._card_device(), False, False, 0)
+            self.system_content.pack_start(self._card_gpu(), False, False, 0)
+            self.system_content.pack_start(self._card_storage(), False, False, 0)
+            self.system_content.pack_start(self._card_battery(), False, False, 0)
+            self.system_content.pack_start(self._card_wifi(), False, False, 0)
+            self.system_content.show_all()
+
+        def _card_update(self):
+            frame, box = make_card("Updates")
+            version = read_text("/etc/shimboot-custom-version") or "unknown"
+            status = make_label(f"You have version {version}. Checking for a newer one...")
+            box.pack_start(status, False, False, 0)
+            notes = make_label("", selectable=True)
+            notes.get_style_context().add_class("subtitle")
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            alive = [True]
+            frame.connect("destroy", lambda w: alive.__setitem__(0, False))
+
+            def show(rc, so, se):
+                if not alive[0]:
+                    return False
+                try:
+                    release = json.loads(so) if rc == 0 else None
+                except ValueError:
+                    rc = 1
+                if rc != 0:
+                    status.set_text(f"You have version {version}. Could not check for updates (no internet?).")
+                elif not release:
+                    status.set_text(f"You have version {version}, the newest one.")
+                else:
+                    status.set_text(f"Version {release['version']} is out (you have {version}). "
+                                    "Your games, apps and files stay as they are.")
+                    if release["notes"]:
+                        notes.set_text(release["notes"][:1500])
+                        box.pack_start(notes, False, False, 2)
+                    row.pack_start(button(
+                        f"Install {release['version']}", "system-software-update-symbolic", "suggested-action",
+                        on_click=lambda: self._show_task(
+                            "Updating Shimboot", ["/usr/local/bin/shimboot-update", "install"],
+                            on_done=lambda ok: self.refresh_system()),
+                    ), False, False, 0)
+                    box.pack_start(row, False, False, 4)
+                    box.show_all()
+                return False
+
+            def worker():
+                GLib.idle_add(show, *run(["/usr/local/bin/shimboot-update", "check"], timeout=40))
+
+            threading.Thread(target=worker, daemon=True).start()
+            return frame
+
+        def _card_game_mode(self):
+            frame, box = make_card("Game Mode")
+            active = os.path.exists("/run/shimboot-game-mode")
+            box.pack_start(make_label(
+                "On: the GPU is at full speed, background services are paused and Steam is minimized. "
+                "It turns off by itself when you restart."
+                if active else
+                "Turns the GPU up to full speed, pauses background services and minimizes Steam "
+                "to leave more memory for the game. Also in the app menu."
+            ), False, False, 0)
+            box.pack_start(button(
+                "Turn Game Mode off" if active else "Turn Game Mode on",
+                "input-gaming-symbolic",
+                None if active else "suggested-action",
+                on_click=self.action_game_mode,
+            ), False, False, 4)
+            return frame
+
+        def action_game_mode(self):
+            def worker():
+                run(["/usr/local/bin/shimboot-game-mode", "toggle"], timeout=40)
+                GLib.idle_add(self._refresh_system_idle)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def _card_device(self):
+            frame, box = make_card("Device")
+            grid = make_grid()
+            mem = get_memory()
+            model = read_nul("/proc/device-tree/model") or "Unknown Chromebook"
+            compat = read_nul("/proc/device-tree/compatible")
+            row = 0
+            row = add_kv(grid, row, "Model", model)
+            if compat:
+                row = add_kv(grid, row, "Board", compat.replace(",", " · "))
+            row = add_kv(grid, row, "Operating system", f"{get_os_pretty()} (arm64)")
+            row = add_kv(grid, row, "Kernel", f"{os.uname().release} (Shimboot RMA shim)")
+            row = add_kv(grid, row, "Hostname", socket.gethostname())
+            row = add_kv(grid, row, "Uptime", get_uptime())
+            row = add_kv(
+                grid,
+                row,
+                "Memory",
+                f"{human_size(mem['total'])} RAM — {human_size(mem['used'])} used "
+                f"({mem['percent']:.0f}%), {human_size(mem['avail'])} available"
+                + (
+                    f"; swap/zram {human_size(mem['swap_total'])} ({human_size(mem['swap_used'])} used)"
+                    if mem.get("swap_total")
+                    else "; swap/zram off"
+                ),
+            )
+            row = add_kv(grid, row, "CPU", f"{os.cpu_count()} cores (ARM64, MediaTek Kompanio 520/528)")
+            box.pack_start(grid, False, False, 0)
+            note = make_markup(
+                "<span foreground='#777777'>Internal eMMC is left untouched (ChromeOS lives there). "
+                "This Linux system runs entirely from the SD card / USB stick.</span>"
+            )
+            box.pack_start(note, False, False, 4)
+            return frame
+
+        def _card_gpu(self):
+            frame, box = make_card("Graphics / GPU")
+            gpu = get_gpu_info()
+            self.gpu_info = gpu
+            grid = make_grid()
+            row = 0
+            bound_txt = ", ".join(f"{d} → {dev}" for d, dev in gpu["bound"]) or "none"
+            row = add_kv(grid, row, "Bound driver(s)", bound_txt)
+            row = add_kv(grid, row, "DRM cards", ", ".join(gpu["drm"]) or "none")
+            row = add_kv(grid, row, "EGL renderer", gpu["renderer"], selectable=True)
+            row = add_kv(grid, row, "Mesa", gpu["mesa"])
+            row = add_kv(grid, row, "Image version", read_text("/etc/shimboot-custom-version") or "unknown")
+            if gpu["accelerated"]:
+                status = f"<span foreground='#1a7f37'><b>{esc(gpu['status'])}</b></span>"
+            elif any(d == "panfrost" for d, _ in gpu["bound"]):
+                status = f"<span foreground='#b35900'><b>{esc(gpu['status'])}</b></span>"
+            else:
+                status = f"<span foreground='#c01c28'><b>{esc(gpu['status'])}</b></span>"
+            row = add_kv(grid, row, "Status", status, value_markup=True)
+            box.pack_start(grid, False, False, 0)
+
+            hint = make_markup(
+                "<span foreground='#777777'>The GPU is switched to the open <tt>panfrost</tt> "
+                "driver automatically at boot. If the status is not green, try the button "
+                "below, then log out and back in.</span>"
+            )
+            box.pack_start(hint, False, False, 2)
+
+            btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            pan_bound = any(d == "panfrost" for d, _ in gpu["bound"])
+            try_btn = button(
+                "Try enable Panfrost now",
+                "video-display-symbolic",
+                "suggested-action",
+                on_click=self.action_try_gpu,
+            )
+            try_btn.set_sensitive(not pan_bound)
+            btns.pack_start(try_btn, False, False, 0)
+
+            persistent = os.path.exists(GPU_MARKER)
+            cb = Gtk.CheckButton(label="Use Panfrost at every boot")
+            cb.set_active(persistent)
+            cb.connect("toggled", self.action_toggle_gpu_boot)
+            btns.pack_start(cb, False, False, 0)
+            box.pack_start(btns, False, False, 2)
+
+            if pan_bound and os.path.exists("/usr/local/bin/shimboot-gpu-clock"):
+                speed_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                speed_row.pack_start(make_label("GPU speed"), False, False, 0)
+                combo = Gtk.ComboBoxText()
+                for value, text in GPU_SPEEDS:
+                    combo.append(value, text)
+                try:
+                    with open(GPU_MHZ_CONF) as f:
+                        combo.set_active_id(f.read().strip())
+                except OSError:
+                    combo.set_active_id("299")
+                combo.connect("changed", self.action_gpu_speed)
+                # scrolling the page must not change the speed
+                combo.connect("scroll-event", lambda w, e: (w.stop_emission_by_name("scroll-event"), False)[1])
+                speed_row.pack_start(combo, False, False, 0)
+                box.pack_start(speed_row, False, False, 2)
+                live = make_label("")
+                box.pack_start(live, False, False, 2)
+
+                def update_live():
+                    text, slowed = get_gpu_live()
+                    live.set_text("Right now: " + text + (" (slowed down to cool off)" if slowed else ""))
+                    return True
+
+                update_live()
+                timer = GLib.timeout_add_seconds(2, update_live)
+                live.connect("destroy", lambda w: GLib.source_remove(timer))
+                if os.path.exists("/var/lib/shimboot-gpu-clock.reset"):
+                    box.pack_start(make_label(
+                        "The speed was reset to 299 MHz because the Chromebook crashed or was "
+                        "forced off soon after a new speed was set. You can pick it again."
+                    ), False, False, 2)
+
+            log = get_gpu_fix_log()
+            if log:
+                last = "\n".join(log.splitlines()[-6:])
+                log_lbl = make_label(last, selectable=True)
+                log_lbl.get_style_context().add_class("mono")
+                box.pack_start(log_lbl, False, False, 0)
+            return frame
+
+        def _card_storage(self):
+            frame, box = make_card("Storage / SD card / USB")
+            st = get_storage_info()
+            self.storage_info = st
+            grid = make_grid()
+            row = 0
+            row = add_kv(
+                grid,
+                row,
+                "Root filesystem",
+                f"{st['root_src']} ({st['fs']}) — {human_size(st['used'])} used of "
+                f"{human_size(st['total'])} ({st['percent']:.0f}%), {human_size(st['free'])} free",
+            )
+            row = add_kv(
+                grid,
+                row,
+                "Boot device",
+                f"/dev/{st['disk']} — {st['disk_size']}" if st["disk"] else st["root_src"],
+            )
+            row = add_kv(grid, row, "Bus / interface", st["bus"])
+            if st["bus_detail"]:
+                row = add_kv(grid, row, "Details", st["bus_detail"])
+            if st.get("lsblk"):
+                row = add_kv(grid, row, "lsblk", st["lsblk"])
+            row = add_kv(
+                grid,
+                row,
+                "Auto-grow",
+                "done — root partition already fills the card"
+                if st["autogrow_done"]
+                else "not run yet (expands on first boot)",
+            )
+            box.pack_start(grid, False, False, 0)
+
+            bench_btn = button(
+                "Benchmark card speed (32 MB)",
+                "media-flash-symbolic",
+                on_click=self.action_benchmark,
+            )
+            box.pack_start(bench_btn, False, False, 2)
+            self.bench_label = make_label(
+                "Tip: SD cards slower than USB 3.0 / SDR104 make booting and apps sluggish.",
+                selectable=True,
+            )
+            self.bench_label.get_style_context().add_class("subtitle")
+            box.pack_start(self.bench_label, False, False, 0)
+            note = make_markup(
+                "<span foreground='#777777'>SD cards are not USB 2.0/3.0 — the SD interface "
+                "uses its own timing mode (shown above when the kernel exposes it). "
+                "USB sticks are reported as USB 2.0 (480 Mbps) or USB 3.x (5+ Gbps).</span>"
+            )
+            box.pack_start(note, False, False, 0)
+            return frame
+
+        def _card_battery(self):
+            frame, box = make_card("Battery & charging")
+            b = get_battery_info()
+            grid = make_grid()
+            if not b["present"]:
+                box.pack_start(make_label("No battery information exposed by the shim kernel."), False, False, 0)
+            else:
+                row = 0
+                status = b["status"] or "unknown"
+                cap = f" ({b['capacity']}%)" if b["capacity"] else ""
+                row = add_kv(grid, row, "Battery", f"{status}{cap}")
+                if b["power_w"] is not None:
+                    row = add_kv(grid, row, "Power now", f"{b['power_w']:.1f} W")
+                if b["voltage"] is not None:
+                    row = add_kv(grid, row, "Voltage", f"{b['voltage']:.2f} V")
+                if b["cycle_count"]:
+                    row = add_kv(grid, row, "Cycle count", b["cycle_count"])
+                if b["health"]:
+                    row = add_kv(grid, row, "Health", b["health"])
+                row = add_kv(grid, row, "Charger online", ", ".join(b["online"]) or "none detected")
+                box.pack_start(grid, False, False, 0)
+            quirk = make_markup(
+                "<span foreground='#b35900'><b>Known Shimboot quirk:</b></span> "
+                "<span foreground='#555555'>charging inside Linux is often limited to about "
+                "15 W (Shimboot issues #215 / #118) because the shim kernel does not "
+                "negotiate fast charging. Workaround: shut down completely, plug in the "
+                "charger while the Chromebook is off, then boot Linux with the charger "
+                "still connected. Charging speed should then be normal.</span>"
+            )
+            box.pack_start(quirk, False, False, 0)
+            return frame
+
+        def _card_wifi(self):
+            frame, box = make_card("Wi-Fi & MAC address")
+            w = get_wifi_info()
+            grid = make_grid()
+            row = 0
+            row = add_kv(grid, row, "Wi-Fi interface", w["iface"] or "not found")
+            row = add_kv(grid, row, "Connection", f"{w['ssid'] or w['connection'] or 'not connected'} ({w['state'] or 'unknown'})")
+            row = add_kv(grid, row, "Current MAC", w["mac"] or "unknown")
+            mode_desc = {
+                "stable": "stable random per network (changes per Wi-Fi, stays the same for that network)",
+                "random": "new random MAC every connection",
+                "permanent": "hardware MAC (randomization off)",
+            }.get(w["mode"], w["mode"])
+            row = add_kv(grid, row, "MAC policy", mode_desc)
+            row = add_kv(grid, row, "Scan random MAC", w["scan_rand"])
+            box.pack_start(grid, False, False, 0)
+            box.pack_start(
+                make_markup("<span foreground='#777777'>Change this in the Settings tab.</span>"),
+                False,
+                False,
+                0,
+            )
+            return frame
+
+        def _card_diag_short(self):
+            frame, box = make_card("Quick help")
+            txt = make_label(
+                "Use the Diagnostics tab to collect a full report (GPU, SD card timing, "
+                "charger, Wi-Fi, logs) and save it to the Desktop. README.txt opens in Kate."
+            )
+            box.pack_start(txt, False, False, 0)
+            return frame
+
+        def _show_task(self, title, command, on_done=None):
+            dlg = TaskDialog(self, title, command, on_done=on_done)
+            self._dialogs.append(dlg)
+            dlg.connect("destroy", lambda w: self._dialogs.remove(w) if w in self._dialogs else None)
+            return dlg
+
+        # ----- actions from system page -----
+        def action_try_gpu(self):
+            def done(ok):
+                self.refresh_system()
+
+            dlg = self._show_task(
+                "Trying to bind Panfrost GPU driver",
+                ["sudo", "-n", "/usr/local/bin/shimboot-gpu-fix"],
+                on_done=done,
+            )
+            dlg.append("Running GPU driver rebind helper...\n")
+
+        def action_gpu_speed(self, combo):
+            value = combo.get_active_id()
+            if value in dict(GPU_SPEEDS):
+                # the service picks the new value up within a few seconds
+                rc, so, se = run(["sudo", "-n", "sh", "-c", f"echo {value} > {GPU_MHZ_CONF}"], timeout=5)
+                if rc != 0:
+                    dlg = Gtk.MessageDialog(
+                        transient_for=self, modal=True, message_type=Gtk.MessageType.ERROR,
+                        buttons=Gtk.ButtonsType.CLOSE, text="Could not save the GPU speed",
+                    )
+                    dlg.format_secondary_text(se.strip() or "sudo failed")
+                    dlg.run()
+                    dlg.destroy()
+
+        def action_toggle_gpu_boot(self, cb):
+            enable = cb.get_active()
+            cmd = ["sudo", "-n", "touch", GPU_MARKER] if enable else ["sudo", "-n", "rm", "-f", GPU_MARKER]
+            rc, so, se = run(cmd, timeout=5)
+            if rc != 0:
+                dlg = Gtk.MessageDialog(
+                    transient_for=self,
+                    modal=True,
+                    message_type=Gtk.MessageType.ERROR,
+                    buttons=Gtk.ButtonsType.CLOSE,
+                    text="Could not change boot setting",
+                )
+                dlg.format_secondary_text(se.strip() or "sudo failed")
+                dlg.run()
+                dlg.destroy()
+            GLib.idle_add(self._refresh_system_idle)
+
+        def _refresh_system_idle(self):
+            self.refresh_system()
+            return False
+
+        def action_benchmark(self):
+            home = os.path.expanduser("~")
+            cache = os.path.join(home, ".cache")
+            os.makedirs(cache, exist_ok=True)
+            testfile = os.path.join(cache, "shimboot-speed-test.bin")
+            script = (
+                "set -e\n"
+                f"echo 'Write test (32 MB, sync to disk)...'\n"
+                f"dd if=/dev/zero of={testfile} bs=1M count=32 conv=fdatasync 2>&1 | tail -1\n"
+                "sync\n"
+                "echo 'Read test (cache dropped)...'\n"
+                f"sync; echo 3 > /proc/sys/vm/drop_caches; dd if={testfile} of=/dev/null bs=1M 2>&1 | tail -1\n"
+                f"rm -f {testfile}\n"
+            )
+
+            def done(ok):
+                self.refresh_system()
+
+            dlg = self._show_task(
+                "Benchmarking SD card / USB storage",
+                ["sudo", "-n", "bash", "-c", script],
+                on_done=done,
+            )
+            dlg.append("Testing write/read speed of the boot card...\n")
+
+        # ----- apps page -----
+        def _make_apps_page(self):
+            update_btn = button("Update system", "software-update-available-symbolic", on_click=self.action_apt_upgrade)
+            flatpak_btn = button("Update Flatpaks", "system-software-update-symbolic", on_click=self.action_flatpak_update)
+            page, self.apps_content = self._make_page(
+                "Install Apps",
+                "One-click installers. Apps are installed system-wide using apt or Flathub.",
+                [flatpak_btn, update_btn],
+            )
+            return page
+
+        def refresh_apps(self):
+            clear_box(self.apps_content)
+            top_frame, top_box = make_card("App store")
+            top_lbl = make_label(
+                "Discover (KDE app store) with the Flathub remote is already installed. "
+                "Use the buttons here for quick common installs, or open Discover for thousands more."
+            )
+            top_box.pack_start(top_lbl, False, False, 0)
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            row.pack_start(
+                button("Open Discover", "system-software-install-symbolic", "suggested-action", on_click=self.action_open_discover),
+                False,
+                False,
+                0,
+            )
+            row.pack_start(
+                button("Install Flatpak app by ID...", "document-save-symbolic", on_click=self.action_flatpak_by_id),
+                False,
+                False,
+                0,
+            )
+            top_box.pack_start(row, False, False, 4)
+            self.apps_content.pack_start(top_frame, False, False, 0)
+
+            mc_frame, mc_box = make_card("Minecraft (Java Edition)")
+            mc_box.pack_start(make_label(
+                "Installs Prism Launcher with the Java versions it needs on this ARM Chromebook, "
+                "and settings for this GPU. Expect low frame rates. The full game needs a "
+                "Microsoft account that owns it; otherwise you get the demo."
+            ), False, False, 0)
+            have_mc = os.path.isdir("/var/lib/flatpak/app/org.prismlauncher.PrismLauncher")
+            mc_box.pack_start(button(
+                "Repair / update Minecraft setup" if have_mc else "Install Minecraft",
+                "folder-download-symbolic",
+                "suggested-action",
+                on_click=lambda: self._run_task(
+                    "Setting up Minecraft",
+                    ["/usr/local/bin/shimboot-minecraft"],
+                    on_done=lambda ok: self.refresh_apps(),
+                ),
+            ), False, False, 4)
+            self.apps_content.pack_start(mc_frame, False, False, 0)
+
+            frame, box = make_card("Quick install (apt packages)")
+            grid = make_grid()
+            rowi = 0
+            for pkg, name, desc in APT_APPS:
+                installed = pk_installed(pkg)
+                name_lbl = make_markup(f"<b>{esc(name)}</b>")
+                desc_lbl = make_label(desc, selectable=False)
+                desc_lbl.get_style_context().add_class("subtitle")
+                vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+                vbox.pack_start(name_lbl, False, False, 0)
+                vbox.pack_start(desc_lbl, False, False, 0)
+                grid.attach(vbox, 0, rowi, 1, 1)
+                if installed:
+                    status_btn = button("Installed", "emblem-ok-symbolic")
+                    status_btn.set_sensitive(False)
+                    status_btn.get_style_context().add_class("ok")
+                else:
+                    status_btn = button(
+                        f"Install {pkg}",
+                        "folder-download-symbolic",
+                        "suggested-action",
+                        on_click=lambda p=pkg, n=name: self.action_install_apt(p, n),
+                    )
+                grid.attach(status_btn, 1, rowi, 1, 1)
+                rowi += 1
+            box.pack_start(grid, False, False, 0)
+            self.apps_content.pack_start(frame, False, False, 0)
+
+            steam_frame, steam_box = make_card("Steam (experimental)")
+            steam_box.pack_start(make_label(
+                "Installs Valve's own ARM version of Steam. The first start downloads a lot more "
+                "and can take 10 minutes. Most games are made for PC chips and go through "
+                "translation, so many will be slow or not start. Try small 2D games first."
+            ), False, False, 0)
+            have_steam = os.path.exists(os.path.expanduser("~/.local/bin/steam-arm"))
+            steam_box.pack_start(button(
+                "Repair Steam setup" if have_steam else "Install Steam",
+                "folder-download-symbolic",
+                "suggested-action",
+                on_click=lambda: self._run_task(
+                    "Setting up Steam",
+                    ["/usr/local/bin/shimboot-steam"],
+                    on_done=lambda ok: self.refresh_apps(),
+                ),
+            ), False, False, 4)
+            self.apps_content.pack_start(steam_frame, False, False, 0)
+            self.apps_content.show_all()
+
+        def _run_task(self, title, command, on_done=None):
+            return self._show_task(title, command, on_done=on_done)
+
+        def action_open_discover(self):
+            try:
+                subprocess.Popen(["plasma-discover"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            except Exception as exc:
+                dlg = Gtk.MessageDialog(
+                    transient_for=self,
+                    modal=True,
+                    message_type=Gtk.MessageType.ERROR,
+                    buttons=Gtk.ButtonsType.CLOSE,
+                    text="Could not open Discover",
+                )
+                dlg.format_secondary_text(str(exc))
+                dlg.run()
+                dlg.destroy()
+
+        def action_install_apt(self, pkg, name):
+            if not re.match(r"^[a-z0-9][a-z0-9+.-]*$", pkg):
+                return
+            script = (
+                "set -e\n"
+                "export DEBIAN_FRONTEND=noninteractive\n"
+                "sudo -n apt-get update\n"
+                f"sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y {pkg}\n"
+                f"shimboot-desktop-icon --package {pkg}\n"
+            )
+            command = ["bash", "-c", script]
+            if pkg == "google-chrome-stable":  # not in Debian
+                command = ["/usr/local/bin/shimboot-chrome"]
+            self._run_task(
+                f"Installing {name}",
+                command,
+                on_done=lambda ok: self.refresh_apps(),
+            )
+
+        def action_apt_upgrade(self):
+            script = (
+                "set -e\n"
+                "export DEBIAN_FRONTEND=noninteractive\n"
+                "sudo -n apt-get update\n"
+                "sudo -n env DEBIAN_FRONTEND=noninteractive apt-get upgrade -y\n"
+                "sudo -n apt-get autoremove -y\n"
+            )
+            self._run_task("Updating system packages", ["bash", "-c", script], on_done=lambda ok: self.refresh_apps())
+
+        def action_flatpak_update(self):
+            script = (
+                "set -e\n"
+                "sudo -n flatpak remote-add --system --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo\n"
+                "sudo -n flatpak update -y --noninteractive --system\n"
+            )
+            self._run_task("Updating Flatpak apps", ["bash", "-c", script], on_done=lambda ok: self.refresh_apps())
+
+        def action_flatpak_by_id(self):
+            dlg = Gtk.Dialog(title="Install Flatpak app", transient_for=self, modal=True)
+            dlg.set_default_size(460, 130)
+            area = dlg.get_content_area()
+            area.set_border_width(12)
+            area.set_spacing(8)
+            area.pack_start(make_label("Flathub application ID (example: org.videolan.VLC):"), False, False, 0)
+            entry = Gtk.Entry()
+            entry.set_placeholder_text("org.example.App")
+            area.pack_start(entry, False, False, 0)
+            dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+            dlg.add_button("Install", Gtk.ResponseType.OK)
+            dlg.show_all()
+            resp = dlg.run()
+            app_id = entry.get_text().strip()
+            dlg.destroy()
+            if resp != Gtk.ResponseType.OK or not app_id:
+                return
+            if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$", app_id):
+                err = Gtk.MessageDialog(
+                    transient_for=self,
+                    modal=True,
+                    message_type=Gtk.MessageType.ERROR,
+                    buttons=Gtk.ButtonsType.CLOSE,
+                    text="That does not look like a valid Flatpak app ID.",
+                )
+                err.run()
+                err.destroy()
+                return
+            script = (
+                "set -e\n"
+                "sudo -n flatpak remote-add --system --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo\n"
+                f"sudo -n flatpak install -y --noninteractive --system flathub {app_id}\n"
+                f"shimboot-desktop-icon {app_id}\n"
+            )
+            self._run_task(f"Installing Flatpak {app_id}", ["bash", "-c", script], on_done=lambda ok: self.refresh_apps())
+
+        # ----- settings page -----
+        def _make_settings_page(self):
+            page, content = self._make_page(
+                "Settings",
+                "Wi-Fi MAC address randomization and other Shimboot preferences",
+            )
+            frame, box = make_card("Wi-Fi MAC address randomization")
+            self.mac_current_label = make_label("")
+            self.mac_current_label.get_style_context().add_class("subtitle")
+            box.pack_start(self.mac_current_label, False, False, 0)
+            desc = make_label(
+                "NetworkManager can hide the Wi-Fi chip's real MAC address. "
+                "'Stable per network' is a good balance: each network sees a random "
+                "but consistent address; 'new random every connection' changes it each time. "
+                "Changing this restarts NetworkManager, so Wi-Fi may reconnect for a few seconds."
+            )
+            box.pack_start(desc, False, False, 4)
+            group = None
+            self.mac_radios = {}
+            for mode in ("stable", "random", "permanent"):
+                rb = Gtk.RadioButton.new_with_label_from_widget(group, MAC_MODES[mode])
+                if group is None:
+                    group = rb
+                rb.connect("toggled", self._on_mac_radio_toggled, mode)
+                box.pack_start(rb, False, False, 0)
+                self.mac_radios[mode] = rb
+            self.mac_apply_btn = button(
+                "Apply MAC setting & reconnect Wi-Fi",
+                "network-wireless-symbolic",
+                "suggested-action",
+                on_click=self.action_apply_mac,
+            )
+            box.pack_start(self.mac_apply_btn, False, False, 6)
+            content.pack_start(frame, False, False, 0)
+
+            frame2, box2 = make_card("Desktop & files")
+            txt = make_label(
+                "Default text editor is Kate — double-clicking README.txt or other text "
+                "files now opens directly in Kate. Chromium is the default web browser. "
+                "The Shimboot Hub icon is on the Desktop and in the application menu."
+            )
+            box2.pack_start(txt, False, False, 0)
+            content.pack_start(frame2, False, False, 0)
+
+            frame3, box3 = make_card("Controls")
+            self.mac_conf_label = make_label("")
+            self.mac_conf_label.set_selectable(True)
+            self.mac_conf_label.get_style_context().add_class("mono")
+            box3.pack_start(self.mac_conf_label, False, False, 0)
+            content.pack_start(frame3, False, False, 0)
+            return page
+
+        def refresh_settings_current(self):
+            mode, scan = get_mac_mode()
+            if hasattr(self, "mac_radios") and self.mac_radios:
+                rb = self.mac_radios.get(mode)
+                if rb is not None and not rb.get_active():
+                    rb.set_active(True)
+            wifi = get_wifi_info()
+            if hasattr(self, "mac_current_label"):
+                self.mac_current_label.set_text(
+                    f"Current Wi-Fi MAC: {wifi['mac'] or 'unknown'} — policy: {MAC_MODES.get(mode, mode)}"
+                )
+            if hasattr(self, "mac_conf_label"):
+                self.mac_conf_label.set_text(read_text(MAC_CONF) or "(config file missing)")
+
+        def _on_mac_radio_toggled(self, rb, mode):
+            pass
+
+        def action_apply_mac(self):
+            mode = "stable"
+            for m, rb in self.mac_radios.items():
+                if rb.get_active():
+                    mode = m
+                    break
+            scan = "no" if mode == "permanent" else "yes"
+            conf = (
+                "# Shimboot Hub: Wi-Fi MAC address randomization.\n"
+                "# stable = random per network (same each time); random = new each connect;\n"
+                "# permanent = hardware MAC (no randomization).\n"
+                "[device]\n"
+                f"wifi.scan-rand-mac-address={scan}\n"
+                "\n"
+                "[connection]\n"
+                f"wifi.cloned-mac-address={mode}\n"
+            )
+            script = (
+                "set -e\n"
+                "cat > /etc/NetworkManager/conf.d/90-shimboot-mac.conf <<'SHIMBOOT_MAC_EOF'\n"
+                + conf
+                + "SHIMBOOT_MAC_EOF\n"
+                "nmcli -t -f UUID,TYPE connection show | while IFS=: read -r uuid type; do\n"
+                "  case \"$type\" in\n"
+                "    802-11-wireless) nmcli connection modify \"$uuid\" wifi.cloned-mac-address \"" + mode + "\" >/dev/null 2>&1 || true ;;\n"
+                "  esac\n"
+                "done\n"
+                "echo 'MAC config saved; restarting NetworkManager...'\n"
+                "systemctl restart NetworkManager || true\n"
+                "echo 'Done. Wi-Fi should reconnect with the new MAC policy.'\n"
+            )
+
+            def done(ok):
+                self.refresh_system()
+                self.refresh_settings_current()
+
+            self._run_task(
+                f"Applying MAC setting: {mode}",
+                ["sudo", "-n", "bash", "-c", script],
+                on_done=done,
+            )
+
+        # ----- diagnostics page -----
+        def _make_diag_page(self):
+            refresh_btn = button("Refresh", "view-refresh-symbolic", on_click=self.action_diag_refresh)
+            copy_btn = button("Copy to clipboard", "edit-copy-symbolic", on_click=self.action_diag_copy)
+            save_btn = button("Save to Desktop", "document-save-symbolic", on_click=self.action_diag_save)
+            page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            header.set_border_width(14)
+            left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            t = make_markup("<b>Diagnostics</b>")
+            t.get_style_context().add_class("title")
+            left.pack_start(t, False, False, 0)
+            s = make_markup(
+                "<span foreground='#777777'>Full report for troubleshooting: GPU, SD card timing, charging, Wi-Fi, logs</span>"
+            )
+            left.pack_start(s, False, False, 0)
+            header.pack_start(left, True, True, 0)
+            for b in (save_btn, copy_btn, refresh_btn):
+                header.pack_end(b, False, False, 0)
+            page.pack_start(header, False, False, 0)
+
+            content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            content.set_border_width(10)
+            self.diag_status = make_label("Loading diagnostics...", selectable=False)
+            self.diag_status.get_style_context().add_class("subtitle")
+            content.pack_start(self.diag_status, False, False, 0)
+            sw = Gtk.ScrolledWindow()
+            sw.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+            sw.set_vexpand(True)
+            sw.set_hexpand(True)
+            self.diag_view = Gtk.TextView()
+            self.diag_view.set_editable(False)
+            self.diag_view.set_cursor_visible(False)
+            self.diag_view.set_wrap_mode(Gtk.WrapMode.NONE)
+            self.diag_view.get_style_context().add_class("mono")
+            self.diag_buf = self.diag_view.get_buffer()
+            sw.add(self.diag_view)
+            content.pack_start(sw, True, True, 0)
+            page.pack_start(content, True, True, 0)
+            return page
+
+        def action_diag_refresh(self):
+            self.diag_status.set_text("Collecting diagnostics...")
+            self.diag_view.set_sensitive(False)
+
+            def worker():
+                text = collect_diagnostics()
+                GLib.idle_add(self._diag_done, text)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def _diag_done(self, text):
+            self.diag_text = text
+            self.diag_buf.set_text(text)
+            self.diag_loaded = True
+            self.diag_view.set_sensitive(True)
+            self.diag_status.set_text(f"Report collected at {datetime.datetime.now().strftime('%H:%M:%S')} ({len(text.splitlines())} lines)")
+            return False
+
+        def action_diag_copy(self):
+            text = self.diag_text or collect_diagnostics()
+            cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+            cb.set_text(text, -1)
+            cb.store()
+            self.diag_status.set_text("Diagnostics copied to clipboard.")
+
+        def action_diag_save(self):
+            text = self.diag_text or collect_diagnostics()
+            os.makedirs(DESKTOP_DIR, exist_ok=True)
+            path = os.path.join(DESKTOP_DIR, "shimboot-diagnostics.txt")
+            try:
+                with open(path, "w") as f:
+                    f.write(text)
+                self.diag_status.set_text(f"Saved to {path}")
+            except Exception as exc:
+                self.diag_status.set_text(f"Could not save: {exc}")
+
+        def _on_page_change(self, stack, pspec):
+            page = stack.get_visible_child()
+            if page is self.diag_page and not self.diag_loaded:
+                self.action_diag_refresh()
+            elif page is self.system_page:
+                self.refresh_system()
+            elif page is self.apps_page:
+                self.refresh_apps()
+            elif page is self.settings_page:
+                self.refresh_settings_current()
+
+    css_provider = Gtk.CssProvider()
+    css = b"""
+    .title { font-size: 19px; font-weight: bold; }
+    .card-title { font-size: 13px; font-weight: bold; }
+    .subtitle { opacity: 0.72; }
+    .mono { font-family: monospace; font-size: 9.5pt; }
+    .ok { color: #1a7f37; }
+    .sidebar { background-color: alpha(#000000, 0.035); }
+    """
+    try:
+        css_provider.load_from_data(css)
+        Gdk.Screen.get_default().get_style_context().add_provider(
+            css_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+    except Exception:
+        pass
+
+    win = HubWindow()
+    win.show_all()
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

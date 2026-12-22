@@ -1,0 +1,8 @@
+// Shimboot-custom: let the autologin desktop user "user" do admin tasks
+// (Flatpak installs from Discover, mounting disks, ...) without a password
+// prompt. Matches the passwordless sudoers rule for the same account.
+polkit.addRule(function(action, subject) {
+  if (subject.user == "user") {
+    return polkit.Result.YES;
+  }
+});

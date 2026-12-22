@@ -1,0 +1,8 @@
+[Unit]
+Description=Shimboot: set the time zone from the network location
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/shimboot-timezone --auto
+TimeoutStartSec=120

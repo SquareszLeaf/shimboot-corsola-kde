@@ -1,0 +1,23 @@
+#!/bin/bash
+# Put an app's icon on the current user's desktop.
+#   shimboot-desktop-icon org.example.App       by launcher name
+#   shimboot-desktop-icon --package vlc         all launchers of an apt package
+set -u
+DIRS="$HOME/.local/share/applications /var/lib/flatpak/exports/share/applications /usr/local/share/applications /usr/share/applications"
+desk=$(xdg-user-dir DESKTOP 2>/dev/null); [ -n "$desk" ] && [ "$desk" != "$HOME" ] || desk=$HOME/Desktop
+mkdir -p "$desk"
+
+add() {
+  [ -f "$1" ] && ! grep -qiE '^(NoDisplay|Hidden)=true' "$1" || return 1
+  # executable copies open without KDE asking whether to trust them
+  install -m 0755 "$1" "$desk/$(basename "$1")" && echo "Added a desktop icon: $(sed -n 's/^Name=//p' "$1" | head -1)"
+}
+
+if [ "${1:-}" = --package ]; then
+  # LibreOffice is split over many packages; its start screen opens them all
+  [ "$2" = libreoffice ] && exec "$0" libreoffice-startcenter
+  dpkg -L "$2" 2>/dev/null | grep -E '^/usr/share/applications/[^/]+\.desktop$' | while read -r f; do add "$f"; done
+  exit 0
+fi
+for d in $DIRS; do add "$d/$1.desktop" && exit 0; done
+echo "No launcher found for $1"

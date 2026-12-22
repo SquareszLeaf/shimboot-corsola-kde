@@ -1,0 +1,100 @@
+#!/bin/bash
+# Holds the MT8186 GPU at the speed in /etc/shimboot-gpu-mhz (see
+# gpu-module/shimboot_gpuclk.c). 299 = the boot speed. Run by
+# shimboot-gpu-clock.service; the file is re-read every few seconds.
+set -u
+CONF=/etc/shimboot-gpu-mhz
+KO=/usr/local/lib/shimboot/shimboot_gpuclk.ko
+PARAM=/sys/module/shimboot_gpuclk/parameters/mhz
+GUARD=/var/lib/shimboot-gpu-clock.unproven
+PROVEN=/var/lib/shimboot-gpu-clock.proven   # fastest speed that lasted 3 minutes
+RESET=/var/lib/shimboot-gpu-clock.reset     # tells the Hub why it is at 299
+STEPS="299 332 366 400 434 484 535 586 637 690 743 796 850 900 950 1000"
+HOT=${SHIMBOOT_GPU_HOT:-85000}    # millidegrees: step down to HOT_MHZ
+COOL=${SHIMBOOT_GPU_COOL:-75000}  # go back once below this
+HOT_MHZ=586
+
+driver=$(basename "$(readlink /sys/bus/platform/devices/13040000.mali/driver)" 2>/dev/null)
+[ "$driver" = panfrost ] || { echo "GPU is not on panfrost; leaving its speed alone"; exit 0; }
+[ -e "$PARAM" ] || insmod "$KO" || { echo "cannot load $KO (different shim kernel?)"; exit 0; }
+
+temp() {
+  local z t max=0
+  for z in /sys/class/thermal/thermal_zone*; do
+    case "$(cat "$z/type")" in
+      mfg|soc_max) t=$(cat "$z/temp" 2>/dev/null) && [ "$t" -gt "$max" ] && max=$t ;;
+    esac
+  done
+  echo "$max"
+}
+
+wanted() {
+  local v
+  v=$(tr -dc 0-9 < "$CONF" 2>/dev/null)
+  echo "${v:-299}"
+}
+
+is_step() { case " $STEPS " in *" $1 "*) return 0 ;; esac; return 1; }
+
+# Restarted while Game Mode was on: go back to the speed from before it.
+SAVED=/var/lib/shimboot-game-mode.mhz
+if [ -s "$SAVED" ] && [ ! -e /run/shimboot-game-mode ]; then
+  cp "$SAVED" "$CONF"
+  rm -f "$SAVED"
+fi
+
+# A guard left over means the last session died soon after trying a new speed.
+if [ -e "$GUARD" ]; then
+  echo "last session ended badly soon after setting $(cat "$GUARD") MHz; staying at 299"
+  echo 299 > "$CONF"
+  touch "$RESET"
+  rm -f "$GUARD"
+fi
+
+stop() { echo 299 > "$PARAM"; rm -f "$GUARD"; exit 0; }
+trap stop TERM INT
+
+applied=   # unknown, so the first round always sets the speed
+since=0
+hot=0
+bad=
+while true; do
+  t=$(temp)
+  if [ "$t" -ge "$HOT" ] || [ "$t" -eq 0 ]; then hot=1   # 0: no sensor readable
+  elif [ "$t" -lt "$COOL" ]; then hot=0; fi
+  want=$(wanted)
+  if ! is_step "$want"; then
+    [ "$bad" = "$want" ] || echo "ignoring $want MHz: not one of the chip's steps"
+    bad=$want
+    want=299
+  fi
+  [ "$want" = 299 ] || rm -f "$RESET"
+  [ "$hot" = 1 ] && [ "$want" -gt "$HOT_MHZ" ] && want=$HOT_MHZ
+
+  if [ "$want" != "$applied" ]; then
+    # Only a speed that never lasted 3 minutes here needs the guard. Slowing
+    # down must never wait for the card.
+    proven=$(cat "$PROVEN" 2>/dev/null)
+    if [ "$want" -gt "${proven:-299}" ]; then
+      echo "$want" > "$GUARD"
+      sync "$GUARD"
+    else
+      rm -f "$GUARD"
+    fi
+    if echo "$want" > "$PARAM" 2>/dev/null; then
+      echo "GPU now $(cat "$PARAM") MHz (temperature $((t / 1000))C)"
+      applied=$want
+      since=$SECONDS
+    else
+      echo "setting $want MHz failed, will retry"
+      rm -f "$GUARD"
+    fi
+  fi
+
+  if [ -e "$GUARD" ] && [ $((SECONDS - since)) -ge 180 ]; then
+    echo "$applied" > "$PROVEN"
+    rm -f "$GUARD"
+  fi
+  sleep 5 &
+  wait $!
+done

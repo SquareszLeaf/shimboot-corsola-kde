@@ -1,0 +1,135 @@
+#!/usr/bin/python3 -I
+"""Set up Minecraft Java (Prism Launcher) on this ARM64 Shimboot system.
+
+Run as the desktop user (Shimboot Hub does). Safe to run again.
+ - installs Prism Launcher from Flathub
+ - lets Minecraft start on the Panfrost GPU (it reports GL 3.1; the game wants 3.3)
+ - installs Temurin Java 8/17/21/25, because Prism has no automatic Java for linux-arm64
+ - caps game memory at 2 GB
+"""
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.request
+
+APP = "org.prismlauncher.PrismLauncher"
+HOME = os.path.expanduser("~")
+DATA = f"{HOME}/.var/app/{APP}/data/PrismLauncher"
+JAVA_VERSIONS = (8, 17, 21, 25)
+SETTINGS = {
+    "AutomaticJavaDownload": "false",
+    "AutomaticJavaSwitch": "true",
+    "JavaDir": "java",
+    "MaxMemAlloc": "2048",
+    "MinMemAlloc": "512",
+}
+
+
+def say(text):
+    print(text, flush=True)
+
+
+def run(*cmd):
+    subprocess.run(cmd, check=True)
+
+
+def fetch(url):
+    request = urllib.request.Request(url, headers={"User-Agent": "java-setup/1.0"})
+    return urllib.request.urlopen(request, timeout=300)
+
+
+def install_prism():
+    say("==> Installing Prism Launcher (large download, be patient)")
+    run("sudo", "-n", "flatpak", "remote-add", "--system", "--if-not-exists", "flathub",
+        "https://dl.flathub.org/repo/flathub.flatpakrepo")
+    run("sudo", "-n", "flatpak", "install", "-y", "--noninteractive", "--or-update",
+        "--system", "flathub", APP)
+    run("sudo", "-n", "flatpak", "override", "--system",
+        "--env=MESA_GL_VERSION_OVERRIDE=3.3", "--env=MESA_GLSL_VERSION_OVERRIDE=330", APP)
+
+
+def install_java(version):
+    dest = f"{DATA}/java/temurin-{version}-jre"
+    if os.path.exists(f"{dest}/bin/java"):
+        say(f"==> Java {version}: already installed")
+        return
+    say(f"==> Java {version}: downloading")
+    api = (f"https://api.adoptium.net/v3/assets/latest/{version}/hotspot"
+           "?architecture=aarch64&image_type=jre&os=linux&vendor=eclipse")
+    with fetch(api) as reply:
+        package = json.load(reply)[0]["binary"]["package"]
+    os.makedirs(f"{DATA}/java", exist_ok=True)
+    # unpack in a new empty directory next to the destination
+    with tempfile.TemporaryDirectory(dir=f"{DATA}/java", prefix=".new-") as tmp:
+        archive, out = f"{tmp}/jre.tar.gz", f"{tmp}/out"
+        digest = hashlib.sha256()
+        with fetch(package["link"]) as reply, open(archive, "wb") as target:
+            while chunk := reply.read(1 << 20):
+                digest.update(chunk)
+                target.write(chunk)
+        if digest.hexdigest() != package["checksum"]:
+            raise RuntimeError(f"Java {version}: checksum mismatch, not installing")
+        os.mkdir(out)
+        with tarfile.open(archive) as tar:
+            tar.extractall(out, filter="data")
+        os.sync()  # a power cut must not leave a damaged Java that looks installed
+        shutil.rmtree(dest, ignore_errors=True)
+        os.rename(f"{out}/{os.listdir(out)[0]}", dest)
+    say(f"==> Java {version}: installed")
+
+
+def configure_prism():
+    running = subprocess.run(["flatpak", "ps", "--columns=application"],
+                             capture_output=True, text=True).stdout.split()
+    if APP in running:
+        say("==> Prism is open: close it and run this again to apply memory settings")
+        return
+    path = f"{DATA}/prismlauncher.cfg"
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        lines = ["[General]", "ConfigVersion=1.3"]
+    if "[General]" not in lines:
+        lines.insert(0, "[General]")
+    start = lines.index("[General]") + 1
+    end = next((i for i in range(start, len(lines)) if lines[i].startswith("[")), len(lines))
+    left = dict(SETTINGS)
+    for i in range(start, end):
+        key = lines[i].split("=", 1)[0]
+        if key in left:
+            lines[i] = f"{key}={left.pop(key)}"
+    lines[end:end] = [f"{k}={v}" for k, v in left.items()]
+    os.makedirs(DATA, exist_ok=True)
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    say("==> Prism settings applied (2 GB memory, automatic Java choice)")
+
+
+def main():
+    if os.geteuid() == 0:
+        sys.exit("Run this as the normal user, not root.")
+    install_prism()
+    failed = []
+    for version in JAVA_VERSIONS:
+        try:
+            install_java(version)
+        except Exception as error:
+            say(f"==> Java {version}: FAILED ({error})")
+            failed.append(str(version))
+    configure_prism()
+    subprocess.run(["shimboot-desktop-icon", APP], check=False)
+    os.sync()
+    if failed:
+        sys.exit(f"\nJava {', '.join(failed)} did not install. Check Wi-Fi and run this again.")
+    say("\nDone. Open Prism Launcher from the app menu.")
+    say("Tip: in the game, lower render distance to 6 and use the fastest graphics.")
+
+
+if __name__ == "__main__":
+    main()

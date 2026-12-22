@@ -1,0 +1,5 @@
+# The system runs from a USB card: after sleep, treat it as the same device
+# instead of unplugging it (which would take the whole system down).
+ACTION=="add|change", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", TEST=="power/persist", ATTR{power/persist}="1"
+# A bumped USB mouse should not wake it; lid, keyboard and power button do.
+ACTION=="add|change", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", TEST=="power/wakeup", ATTR{power/wakeup}="disabled"

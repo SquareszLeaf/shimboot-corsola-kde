@@ -1,0 +1,32 @@
+#!/bin/bash
+# First-boot (and idempotent) expansion of the Shimboot root filesystem so it
+# fills the whole disk. Non-interactive version of /usr/local/bin/expand_rootfs.
+# growpart returns 1 ("NOCHANGE") when the partition is already full size;
+# resize2fs is a no-op then, so re-running is always safe.
+set -u
+TAG=shimboot-autogrow
+done_file=/var/lib/shimboot-autogrow.done
+
+root_dev="$(findmnt -no SOURCE /)"
+if [ -z "$root_dev" ] || ! [ -b "$root_dev" ]; then
+  logger -t "$TAG" "root device '$root_dev' is not a block device; skipping"
+  touch "$done_file"
+  exit 0
+fi
+
+part_name="$(basename "$root_dev")"
+disk_name="$(lsblk -no PKNAME "$root_dev" | head -n1)"
+part_num="$(cat "/sys/class/block/$part_name/partition" 2>/dev/null || true)"
+disk_dev="/dev/$disk_name"
+
+logger -t "$TAG" "root=$root_dev disk=$disk_dev part=$part_num"
+if [ -n "$disk_name" ] && [ -n "$part_num" ] && [ -b "$disk_dev" ]; then
+  growpart "$disk_dev" "$part_num" || true
+  # Tell the kernel to re-read the partition table size, then grow the fs online.
+  partx -u "$root_dev" 2>/dev/null || true
+  resize2fs "$root_dev" || true
+fi
+
+touch "$done_file"
+logger -t "$TAG" "finished: $(df -h / | tail -n1)"
+exit 0

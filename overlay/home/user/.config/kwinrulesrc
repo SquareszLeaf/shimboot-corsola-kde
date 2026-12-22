@@ -1,0 +1,12 @@
+[General]
+count=1
+rules=shimboot-steam-titlebar
+
+[shimboot-steam-titlebar]
+Description=Steam: normal title bar, so it can be moved and resized
+noborder=false
+noborderrule=2
+types=1
+wmclass=steam
+wmclasscomplete=false
+wmclassmatch=1

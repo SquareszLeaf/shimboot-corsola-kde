@@ -1,0 +1,3 @@
+# Some USB card readers (seen: 14cd:1212) return scrambled data for requests
+# over 64KB. Cap USB disks to 64KB. The bootloader does the same for the root disk.
+ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", ENV{ID_BUS}=="usb", ATTR{queue/max_sectors_kb}="64"

@@ -1,0 +1,4 @@
+#!/bin/sh
+# A network came up: check the time zone in the background.
+[ "$2" = up ] && [ "$1" != lo ] && systemctl start --no-block shimboot-timezone.service
+exit 0

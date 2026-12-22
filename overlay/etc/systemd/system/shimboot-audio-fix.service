@@ -1,0 +1,13 @@
+[Unit]
+Description=Start the built-in sound card without its DSP
+After=local-fs.target systemd-udev-settle.service
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/shimboot-audio-fix
+TimeoutStartSec=30
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Game Mode (on/off)
+Comment=GPU at full speed, background services paused, Steam minimized
+Exec=/usr/local/bin/shimboot-game-mode toggle
+Icon=input-gaming
+Terminal=false
+Categories=Game;

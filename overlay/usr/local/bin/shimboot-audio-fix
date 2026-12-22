@@ -1,0 +1,31 @@
+#!/bin/bash
+# Start the built-in sound card (headphone jack, speakers, microphone) without
+# its DSP: the shim kernel's DSP driver is too old for the DSP files.
+# /etc/modprobe.d/shimboot-audio.conf keeps the DSP driver from loading first.
+# Must be the FIRST attempt since power-on. A failed attempt leaves the codec's
+# clocks registered, and retrying after that can crash the kernel.
+set -u
+LOG=/run/shimboot-audio-fix.log
+KO=/usr/local/lib/shimboot/shimboot_audio.ko
+GUARD=/var/lib/shimboot-audio-fix.attempting
+DRV=/sys/bus/platform/drivers/mt8186_mt6366_rt1019_rt5682s
+log() { printf '%s\n' "$*" | tee -a "$LOG"; }
+
+[ -d "$DRV" ] || { log "no MT8186 sound card here"; exit 0; }
+grep -q '\[' /proc/asound/cards && [ -e "$DRV/sound" ] && { log "already running"; exit 0; }
+[ -f "$KO" ] || { log "FAILED: $KO missing"; exit 1; }
+if grep -qE '^(snd_sof_mt8186|shimboot_audio) ' /proc/modules; then
+  log "SKIPPED: sound was already tried since power-on; restart to try again"; exit 0
+fi
+# If the last attempt never finished (freeze/crash), skip this boot.
+if [ -e "$GUARD" ]; then
+  log "SKIPPED: the previous attempt did not finish. It will be tried again next boot."
+  rm -f "$GUARD"; exit 0
+fi
+touch "$GUARD"; sync
+insmod "$KO" 2>>"$LOG" || { log "FAILED: could not load $KO (different shim kernel?)"; rm -f "$GUARD"; exit 1; }
+[ -e "$DRV/sound" ] || echo sound > "$DRV/bind" 2>>"$LOG"
+sleep 3
+rm -f "$GUARD"; sync
+[ -e "$DRV/sound" ] && { log "SUCCESS: $(sed -n 1p /proc/asound/cards)"; exit 0; }
+log "FAILED: sound card did not start (see dmesg)"; exit 1

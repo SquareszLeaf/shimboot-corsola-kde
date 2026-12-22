@@ -1,0 +1,43 @@
+#!/bin/bash
+# Install the kit's system files. Used by the image build (from
+# shimboot-customize.sh, in a chroot) and by shimboot-update on a running
+# Chromebook, so both always get the same files. Never touches /home settings.
+#   shimboot-install-files.sh <overlay dir> [--update]
+set -euo pipefail
+KIT=${1:?overlay directory missing}
+UPDATE=${2:-}
+[ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
+[ -f "$KIT/usr/local/bin/shimboot-hub" ] || { echo "ERROR: $KIT is not the kit"; exit 1; }
+
+cd "$KIT"
+find etc usr -type f ! -name .DS_Store -print0 | while IFS= read -r -d '' f; do
+  mode=0644
+  case "$f" in
+    usr/local/bin/*|etc/NetworkManager/dispatcher.d/*) mode=0755 ;;
+    etc/sudoers.d/*)
+      mode=0440
+      visudo -cqf "$f" || { echo "ERROR: $f is invalid"; exit 1; } ;;
+    etc/NetworkManager/conf.d/90-shimboot-mac.conf)
+      # Shimboot Hub changes this one; keep the user's choice
+      if [ "$UPDATE" = --update ] && [ -e "/$f" ]; then continue; fi ;;
+  esac
+  install -D -m "$mode" -o root -g root "$f" "/$f"
+done
+cd /
+
+for unit in systemd-timesyncd sddm shimboot-autogrow shimboot-flathub shimboot-gpu-fix \
+            shimboot-gpu-clock shimboot-audio-fix shimboot-sleep-fix; do
+  systemctl enable "$unit.service" 2>&1 | grep -v "^Synchronizing\|^Executing" || true
+done
+systemctl --global enable shimboot-update-check.timer 2>&1 || true
+
+if [ "$UPDATE" = --update ]; then
+  systemctl daemon-reload
+  udevadm control --reload
+  sysctl -q -p /etc/sysctl.d/90-shimboot-performance.conf || true
+  # pick up a new version of the speed service (it keeps the chosen speed)
+  systemctl restart shimboot-gpu-clock.service || true
+  if [ -f "$KIT/home/user/Desktop/README.txt" ] && [ -f /home/user/Desktop/README.txt ]; then
+    install -m 0644 -o user -g user "$KIT/home/user/Desktop/README.txt" /home/user/Desktop/README.txt
+  fi
+fi

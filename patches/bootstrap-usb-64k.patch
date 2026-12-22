@@ -1,0 +1,15 @@
+--- a/bootloader/bin/bootstrap.sh	2026-12-21 20:33:43
++++ b/bootloader/bin/bootstrap.sh	2026-12-21 20:33:52
+@@ -418,6 +418,12 @@
+ 
+ main() {
+   echo "starting the shimboot bootloader"
++
++  # shimboot-custom: some USB card readers (seen: 14cd:1212) return scrambled
++  # data for requests over 64KB. Cap them before the root filesystem is read.
++  for q in /sys/block/sd*/queue/max_sectors_kb; do
++    if [ -f "$q" ]; then echo 64 > "$q" || true; fi
++  done
+ 
+   enable_debug_console "$TTY2"
+ 

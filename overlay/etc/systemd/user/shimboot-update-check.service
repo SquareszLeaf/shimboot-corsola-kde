@@ -1,0 +1,5 @@
+[Unit]
+Description=Shimboot: tell the user when a new version is out
+
+[Service]
+ExecStart=/usr/local/bin/shimboot-update notify

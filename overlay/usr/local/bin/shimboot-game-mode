@@ -1,0 +1,67 @@
+#!/bin/bash
+# Game Mode: GPU at full speed, background services paused, Steam minimized.
+#   shimboot-game-mode on|off|toggle|status
+# Ends by itself at a restart: the flag is in /run, and shimboot-gpu-clock puts
+# the saved GPU speed back.
+set -u
+FLAG=/run/shimboot-game-mode              # lists the services that were paused
+SAVED=/var/lib/shimboot-game-mode.mhz
+CONF=/etc/shimboot-gpu-mhz
+SYSTEM="cups-browsed.service cups.service ModemManager.service packagekit.service fwupd.service"
+USERU="app-org.kde.kdeconnect.daemon@autostart.service app-org.kde.xwaylandvideobridge@autostart.service"
+
+note() {
+  echo "$1. $2"
+  gdbus call --session --dest org.freedesktop.Notifications --object-path /org/freedesktop/Notifications \
+    --method org.freedesktop.Notifications.Notify "Game Mode" 0 input-gaming "$1" "$2" '[]' '{}' 5000 >/dev/null 2>&1
+}
+available() { awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo; }
+
+on() {
+  [ -e "$FLAG" ] && { echo "Game Mode is already on"; return; }
+  local before u stopped=""
+  before=$(available)
+  sudo -n cp "$CONF" "$SAVED" 2>/dev/null
+  echo 1000 | sudo -n tee "$CONF" >/dev/null
+  for u in $SYSTEM; do systemctl is-active -q "$u" && stopped="$stopped $u"; done
+  for u in $USERU; do systemctl --user is-active -q "$u" && stopped="$stopped user:$u"; done
+  echo "$stopped" | sudo -n tee "$FLAG" >/dev/null
+  for u in $stopped; do
+    case "$u" in user:*) systemctl --user stop "${u#user:}" ;; *) sudo -n systemctl stop "$u" ;; esac
+  done 2>/dev/null
+  # minimize Steam's own windows; it uses a lot of CPU while visible
+  local js id
+  js=$(mktemp --suffix=.js)
+  echo 'for (const w of workspace.windowList()) if (String(w.resourceClass) == "steam" && w.normalWindow) w.minimized = true;' > "$js"
+  id=$(qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.loadScript "$js" shimboot-game-mode 2>/dev/null)
+  if [ -n "$id" ]; then
+    qdbus6 org.kde.KWin "/Scripting/Script$id" org.kde.kwin.Script.run >/dev/null 2>&1
+    sleep 1
+    qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript shimboot-game-mode >/dev/null 2>&1
+  fi
+  rm -f "$js"
+  sleep 1
+  local tip="" mb
+  mb=$(ps -eo rss,comm | awk '$2 ~ /^chrom/{s+=$1} END{print int(s/1024)}')
+  [ "$mb" -gt 300 ] && tip=" Closing your browser would free more."
+  note "Game Mode is on" "GPU at full speed, $(available) MB of memory free (was $before).$tip"
+}
+
+off() {
+  [ -e "$FLAG" ] || { echo "Game Mode is already off"; return; }
+  local u
+  for u in $(cat "$FLAG"); do
+    case "$u" in user:*) systemctl --user start --no-block "${u#user:}" ;; *) sudo -n systemctl start --no-block "$u" ;; esac
+  done 2>/dev/null
+  [ -s "$SAVED" ] && sudo -n cp "$SAVED" "$CONF"
+  sudo -n rm -f "$SAVED" "$FLAG"
+  note "Game Mode is off" "GPU back to $(cat "$CONF") MHz."
+}
+
+case "${1:-}" in
+  on) on ;;
+  off) off ;;
+  toggle) if [ -e "$FLAG" ]; then off; else on; fi ;;
+  status) if [ -e "$FLAG" ]; then echo on; else echo off; fi ;;
+  *) echo "usage: shimboot-game-mode on|off|toggle|status"; exit 2 ;;
+esac

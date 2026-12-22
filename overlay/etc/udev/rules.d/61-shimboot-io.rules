@@ -1,0 +1,2 @@
+# Slow USB card: BFQ keeps apps responsive while something large is copied.
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="sd[a-z]", ATTR{queue/scheduler}="bfq"

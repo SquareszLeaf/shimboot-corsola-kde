@@ -1,0 +1,45 @@
+#!/bin/bash
+# Set the time zone from the network location (IP address), as root.
+#   --auto   used when a network connects: leaves a zone the user picked alone
+# The lookup service sees only this network's public IP address.
+set -u
+LAST=/var/lib/shimboot-timezone.last   # the zone this script set last
+OFF=/etc/shimboot-timezone.disabled    # create this file to turn --auto off
+
+current=$(readlink -f /etc/localtime); current=${current#/usr/share/zoneinfo/}
+if [ "${1:-}" = --auto ]; then
+  [ -e "$OFF" ] && exit 0
+  last=$(cat "$LAST" 2>/dev/null)
+  case "$current" in
+    Etc/UTC|UTC|"$last") ;;
+    *) echo "time zone was picked by hand ($current), leaving it"; exit 0 ;;
+  esac
+fi
+
+lookup() {
+  python3 -I - "$1" <<'PY'
+import sys, urllib.request
+request = urllib.request.Request(sys.argv[1], headers={"User-Agent": "timezone-setup/1.0"})
+print(urllib.request.urlopen(request, timeout=10).read(100).decode().strip())
+PY
+}
+
+for try in 1 2 3; do
+  for url in https://ipapi.co/timezone/ https://ipinfo.io/timezone; do
+    zone=$(lookup "$url" 2>/dev/null)
+    # accept only a real Area/City name
+    [[ "$zone" =~ ^[A-Za-z]+(/[A-Za-z0-9_+-]+)+$ ]] && [ -f "/usr/share/zoneinfo/$zone" ] || continue
+    if [ "$zone" != "$current" ]; then
+      # directly, because timedatectl is refused ("Access denied") on this system
+      ln -s "/usr/share/zoneinfo/$zone" /etc/localtime.new &&
+        mv -T /etc/localtime.new /etc/localtime || { rm -f /etc/localtime.new; exit 1; }
+      [ ! -e /etc/timezone ] || echo "$zone" > /etc/timezone
+    fi
+    echo "$zone" > "$LAST"
+    echo "time zone: $zone ($(TZ=$zone date '+%H:%M'))"
+    exit 0
+  done
+  sleep 5
+done
+echo "could not look up the time zone (no internet?)"
+exit 1

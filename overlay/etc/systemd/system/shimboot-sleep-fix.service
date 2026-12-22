@@ -1,0 +1,13 @@
+[Unit]
+Description=Let the Chromebook stay asleep (stop the EC from waking it early)
+After=local-fs.target
+ConditionPathExists=/sys/bus/platform/drivers/mt8186_mt6366_rt1019_rt5682s
+ConditionPathExists=!/sys/module/shimboot_sleep
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/insmod /usr/local/lib/shimboot/shimboot_sleep.ko
+
+[Install]
+WantedBy=multi-user.target

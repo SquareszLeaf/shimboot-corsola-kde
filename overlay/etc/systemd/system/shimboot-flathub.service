@@ -1,0 +1,11 @@
+[Unit]
+Description=Shimboot: make sure the system-wide Flathub remote exists
+After=network.target
+Before=graphical.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'flatpak remotes --system | grep -q flathub || flatpak remote-add --system --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo'
+
+[Install]
+WantedBy=multi-user.target

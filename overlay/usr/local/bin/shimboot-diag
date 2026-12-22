@@ -1,0 +1,132 @@
+#!/bin/bash
+# Collects a human-readable diagnostic report for Shimboot Hub / troubleshooting.
+# Safe to run as the normal user; read-only except for an optional debugfs mount
+# and temp files in ~/.cache.
+set -u
+export LC_ALL=C
+
+asroot() {
+  if [ "$(id -u)" = 0 ]; then "$@"; else sudo -n "$@" 2>/dev/null; fi
+}
+section() { printf '\n===== %s =====\n' "$*"; }
+readf() { [ -r "$1" ] && cat "$1" 2>/dev/null; }
+
+section "basics"
+date
+echo "hostname: $(hostname 2>/dev/null)"
+echo "kernel: $(uname -a)"
+echo "os: $(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-unknown}")"
+echo "model: $(tr -d '\0' < /proc/device-tree/model 2>/dev/null || echo unknown)"
+echo "compatible: $(tr '\0' ' ' < /proc/device-tree/compatible 2>/dev/null || echo unknown)"
+echo "uptime: $(uptime 2>/dev/null)"
+echo "kernel cmdline: $(readf /proc/cmdline)"
+
+section "memory / cpu"
+free -h 2>/dev/null
+echo "cpu count: $(nproc 2>/dev/null)"
+grep -m1 -E 'model name|Hardware|Processor' /proc/cpuinfo 2>/dev/null
+for z in /sys/block/zram*; do
+  [ -d "$z" ] || continue
+  echo "zram $(basename "$z"): disksize=$(readf "$z/disksize") mm_stat=$(readf "$z/mm_stat")"
+done
+
+section "root filesystem / block devices"
+findmnt -no SOURCE,FSTYPE,OPTIONS / 2>/dev/null
+df -hT / 2>/dev/null
+lsblk -o NAME,MAJ:MIN,SIZE,TYPE,FSTYPE,LABEL,MOUNTPOINT,MODEL,TRAN,RM,ROTA 2>/dev/null
+
+section "sd / usb storage details"
+for d in /sys/block/mmcblk* /sys/block/sd*; do
+  [ -d "$d" ] || continue
+  base=$(basename "$d")
+  echo "-- $base size_sectors=$(readf "$d/size") removable=$(readf "$d/removable") ro=$(readf "$d/ro")"
+  for f in name type manfid oemid serial date fwrev hwrev csd scr ssr; do
+    p=$(ls /sys/bus/mmc/devices/*/"$f" 2>/dev/null | head -1)
+    [ -n "$p" ] && echo "   mmc_$f: $(readf "$p")"
+  done
+  echo "   vendor=$(readf "$d/device/vendor") model=$(readf "$d/device/model")"
+  p=$(readlink -f "$d" 2>/dev/null); echo "   syspath: $p"
+  speed=$(echo "$p" | grep -oE '/usb[0-9]+/[^/]+' | head -1)
+  if [ -n "$speed" ]; then
+    usbdev=$(echo "$p" | sed -E 's#(/sys/devices/.*/usb[0-9]+/[^/]+)/.*#\1#')
+    echo "   usb_speed: $(readf "$usbdev/speed") Mbps product=$(readf "$usbdev/product") manufacturer=$(readf "$usbdev/manufacturer")"
+  fi
+done
+echo "-- mmc hosts"
+for h in /sys/class/mmc_host/mmc*; do
+  [ -d "$h" ] || continue
+  for dev in "$h"/mmc*:*; do
+    [ -d "$dev" ] || continue
+    echo "$(basename "$dev"): name=$(readf "$dev/name") type=$(readf "$dev/type") serial=$(readf "$dev/serial") date=$(readf "$dev/date")"
+  done
+done
+echo "-- mmc ios (timing/speed mode)"
+if ! ls /sys/kernel/debug/mmc*/ios >/dev/null 2>&1; then
+  asroot mkdir -p /sys/kernel/debug 2>/dev/null
+  asroot mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
+fi
+for f in /sys/kernel/debug/mmc*/ios; do
+  [ -e "$f" ] || continue
+  echo "[$f]"
+  asroot cat "$f" 2>/dev/null || readf "$f"
+done
+[ -e /sys/kernel/debug/mmc0/ios ] || echo "(mmc debugfs not available)"
+
+section "gpu / drm"
+echo "-- platform drivers"
+for drv in panfrost mali mali_kbase; do
+  if [ -d "/sys/bus/platform/drivers/$drv" ]; then
+    echo "[$drv]"; ls -l "/sys/bus/platform/drivers/$drv" 2>/dev/null | grep -E ' -> ' || echo "  (no devices bound)"
+  else
+    echo "[$drv] driver dir not present"
+  fi
+done
+echo "-- drm cards"
+for c in /sys/class/drm/card[0-9]*; do
+  [ -e "$c" ] || continue
+  echo "$(basename "$c"): driver=$(basename "$(readlink -f "$c/device/driver" 2>/dev/null)") uevent=$(tr '\n' ' ' < "$c/device/uevent" 2>/dev/null)"
+done
+echo "-- mesa packages"
+for p in libgl1-mesa-dri libegl-mesa0 mesa-utils libglx-mesa0; do
+  dpkg-query -W -f='${Package} ${Version} ${Status}\n' "$p" 2>/dev/null
+done
+echo "-- eglinfo (renderer lines)"
+timeout 10 eglinfo 2>&1 | grep -iE 'renderer|vendor|device|version' | head -40 || true
+echo "-- glxinfo -B"
+timeout 10 glxinfo -B 2>&1 | head -25 || true
+echo "-- dmesg gpu/drm/mali/panfrost"
+asroot dmesg 2>/dev/null | grep -iE 'panfrost|mali|drm|gpu|mediatek-drm' | tail -80 || true
+
+section "battery / charging"
+for ps in /sys/class/power_supply/*; do
+  [ -d "$ps" ] || continue
+  echo "[$(basename "$ps")] type=$(readf "$ps/type") online=$(readf "$ps/online") status=$(readf "$ps/status") capacity=$(readf "$ps/capacity") power_now=$(readf "$ps/power_now") voltage_now=$(readf "$ps/voltage_now") current_now=$(readf "$ps/current_now") charge_now=$(readf "$ps/charge_now") energy_now=$(readf "$ps/energy_now") cycle_count=$(readf "$ps/cycle_count")"
+done
+echo "-- dmesg charger/power"
+asroot dmesg 2>/dev/null | grep -iE 'charger|power_supply|mt6360|battery|typec|tcpci|pd_|ucsi' | tail -40 || true
+
+section "network / mac"
+nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device 2>/dev/null
+for n in /sys/class/net/*; do
+  [ -e "$n" ] || continue
+  echo "$(basename "$n"): mac=$(readf "$n/address") operstate=$(readf "$n/operstate") speed=$(readf "$n/speed")"
+done
+echo "-- active wifi"
+timeout 5 nmcli -t -f ACTIVE,SSID,SIGNAL dev wifi 2>/dev/null | grep '^yes' || true
+echo "-- NM config"
+for f in /etc/NetworkManager/conf.d/*.conf /etc/NetworkManager/NetworkManager.conf; do
+  [ -r "$f" ] || continue
+  echo "[$f]"; cat "$f"
+done
+
+section "systemd / errors"
+systemctl --failed --no-pager 2>/dev/null
+journalctl -b -p warning --no-pager 2>/dev/null | tail -40
+echo "-- gpu fix log"
+cat /run/shimboot-gpu-fix.log 2>/dev/null || echo "(not run yet)"
+echo "-- autogrow log/state"
+ls -l /var/lib/shimboot-autogrow.done 2>/dev/null || true
+journalctl -b -t shimboot-autogrow --no-pager 2>/dev/null | tail -10
+
+echo
+echo "===== end of report ====="

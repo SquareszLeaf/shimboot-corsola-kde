@@ -1,0 +1,9 @@
+[Unit]
+Description=Shimboot: look for a new version every day
+
+[Timer]
+OnStartupSec=3min
+OnUnitActiveSec=1d
+
+[Install]
+WantedBy=timers.target

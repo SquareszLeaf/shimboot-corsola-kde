@@ -1,0 +1,46 @@
+#!/bin/bash
+# Move the MT8186 GPU from the closed "mali" driver (no userspace here) to the
+# built-in panfrost driver, using shimboot_gpu.ko to relabel it (see gpu-module/).
+# Runs at boot when /etc/shimboot-gpu-fix.enabled exists, or from Shimboot Hub.
+set -u
+LOG=/run/shimboot-gpu-fix.log
+KO=/usr/local/lib/shimboot/shimboot_gpu.ko
+GUARD=/var/lib/shimboot-gpu-fix.attempting
+DEV=13040000.mali
+SYS=/sys/bus/platform
+log() { printf '%s\n' "$*" | tee -a "$LOG"; }
+driver() { basename "$(readlink "$SYS/devices/$DEV/driver" 2>/dev/null)" 2>/dev/null; }
+
+log "[$(date '+%F %T')] shimboot-gpu-fix starting"
+[ "$(driver)" = panfrost ] && { log "SUCCESS: panfrost already bound"; exit 0; }
+[ -f "$KO" ] || { log "FAILED: $KO missing"; exit 1; }
+
+# If the last attempt never finished (freeze/crash), skip once at boot.
+if [ -e "$GUARD" ] && [ "${1:-}" = --boot ]; then
+  log "SKIPPED: previous attempt did not finish. Run Shimboot Hub -> Try enable Panfrost to retry."
+  rm -f "$GUARD"
+  exit 0
+fi
+touch "$GUARD"; sync
+
+d=$(driver)
+[ -n "$d" ] && echo "$DEV" > "$SYS/drivers/$d/unbind" 2>>"$LOG"
+if ! grep -q '^shimboot_gpu ' /proc/modules; then
+  if ! insmod "$KO" 2>>"$LOG"; then
+    log "FAILED: could not load $KO (different shim kernel?)"
+    [ -n "$d" ] && echo "$DEV" > "$SYS/drivers/$d/bind" 2>>"$LOG"
+    rm -f "$GUARD"; exit 1
+  fi
+fi
+echo > "$SYS/devices/$DEV/driver_override"
+[ "$(driver)" = panfrost ] || echo "$DEV" > "$SYS/drivers/panfrost/bind" 2>>"$LOG"
+sleep 1
+rm -f "$GUARD"; sync
+if [ "$(driver)" = panfrost ]; then
+  log "SUCCESS: panfrost bound to $DEV"
+  # at boot, systemd starts the speed service after this one by itself
+  [ "${1:-}" = --boot ] || systemctl start --no-block shimboot-gpu-clock.service
+  exit 0
+fi
+log "FAILED: panfrost did not bind (see dmesg)"
+exit 1

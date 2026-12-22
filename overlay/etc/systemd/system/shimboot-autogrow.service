@@ -1,0 +1,14 @@
+[Unit]
+Description=Shimboot: expand root partition to fill the USB stick on first boot
+ConditionPathExists=!/var/lib/shimboot-autogrow.done
+After=local-fs.target
+Before=graphical.target systemd-user-sessions.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/shimboot_autogrow
+TimeoutStartSec=300
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

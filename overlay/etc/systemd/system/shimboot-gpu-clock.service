@@ -1,0 +1,14 @@
+[Unit]
+Description=Shimboot: Mali GPU speed
+After=shimboot-gpu-fix.service
+
+[Service]
+ExecStart=/usr/local/bin/shimboot-gpu-clock
+# never leave the GPU fast with nothing watching the temperature
+ExecStopPost=-/bin/sh -c 'p=/sys/module/shimboot_gpuclk/parameters/mhz; [ ! -e $p ] || echo 299 > $p'
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

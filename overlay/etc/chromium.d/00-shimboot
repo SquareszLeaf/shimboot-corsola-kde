@@ -1,0 +1,3 @@
+# Sourced by /usr/bin/chromium (Debian). Keep Chromium usable with no keyring
+# prompt and on Wayland when Plasma runs Wayland.
+CHROMIUM_FLAGS="$CHROMIUM_FLAGS --no-first-run --password-store=basic --ozone-platform-hint=auto"

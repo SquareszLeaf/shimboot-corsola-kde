@@ -1,0 +1,43 @@
+diff --git a/bootloader/bin/bootstrap.sh b/bootloader/bin/bootstrap.sh
+index 3e5c72d..d36d98a 100755
+--- a/bootloader/bin/bootstrap.sh
++++ b/bootloader/bin/bootstrap.sh
+@@ -150,7 +150,37 @@ get_selection() {
+   local rootfs_partitions="$1"
+   local i=1
+ 
+-  read -p "Your selection: " selection
++  # shimboot-custom: when there is exactly one Shimboot Linux rootfs partition,
++  # boot it automatically after a short countdown so a friend only has to plug
++  # the USB stick in and power on. Pressing any key shows the normal menu.
++  # ChromeOS_ROOT-* entries are never auto-booted.
++  local linux_count=0
++  local linux_index=0
++  local idx=0
++  local entry=""
++  for entry in $rootfs_partitions; do
++    idx=$((idx+1))
++    case "$entry" in
++      *:CrOS) ;;
++      *) linux_count=$((linux_count+1)); if [ "$linux_index" = "0" ]; then linux_index=$idx; fi ;;
++    esac
++  done
++
++  if [ "$linux_count" = "1" ]; then
++    echo "Booting Linux automatically in 5 seconds (press any key for the menu)..."
++    selection=""
++    read -t 5 -n 1 selection
++    if [ "$?" = "0" ] && [ -n "$selection" ]; then
++      local first_char="$selection"
++      read -p "Your selection: " rest
++      selection="${first_char}${rest}"
++    else
++      selection="$linux_index"
++    fi
++  else
++    read -p "Your selection: " selection
++  fi
++
+   if [ "$selection" = "q" ]; then
+     echo "rebooting now."
+     reboot -f

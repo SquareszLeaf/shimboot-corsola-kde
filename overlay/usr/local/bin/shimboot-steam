@@ -1,0 +1,242 @@
+#!/usr/bin/python3 -I
+"""Set up Valve's native ARM64 Steam client on this Shimboot system.
+
+Run as the desktop user (Shimboot Hub does). Safe to run again.
+This is the client Valve ships for ARM SteamOS: it downloads from Valve's own
+servers, verifies checksums, and updates itself on first start. Most Steam
+games are x86 and are not covered by this.
+"""
+import hashlib
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import urllib.request
+import zipfile
+
+CDN = "https://client-update.steamstatic.com"
+RUNTIME = "https://repo.steampowered.com/steamrt3c/images"
+MANIFEST = "steam_client_linuxarm64"
+RUNTIME_FILE = "steam-runtime-steamrt-arm64.tar.xz"
+# PC (x86) system files for Steam's FEX translator, from the FEX project. Steam
+# looks for them in GUEST_DIR; ARM SteamOS has them built in. Checksum as pinned
+# by the Armada project (github.com/armada-os/armada).
+GUEST_URL = "https://rootfs.fex-emu.gg/ArchLinux/2026-08-11/ArchLinux.sqsh"
+GUEST_SHA256 = "5d0c1a38590c68e5c2597c2c8a26d2f80170b1b738c857d63e1cdadada5f5f2a"
+GUEST_DIR = "/usr/share/guestos/fex-mesa"
+GUEST_FILE = "/var/lib/shimboot/fex-guest-2026-08-11.sqsh"
+GUEST_UNIT = "usr-share-guestos-fex\\x2dmesa.mount"
+HOME = os.path.expanduser("~")
+ROOT = f"{HOME}/.local/share/Steam"
+
+LAUNCHER = """#!/bin/bash
+# Valve's ARM64 Steam client (installed by shimboot-steam)
+ROOT="$HOME/.local/share/Steam"
+RT="$ROOT/steam-runtime-steamrt-arm64"
+export LD_LIBRARY_PATH="$ROOT/steamrtarm64:$ROOT/lib/aarch64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export PATH="$RT/bin:$PATH"
+export SYSTEM_PATH="$PATH" SYSTEM_LD_LIBRARY_PATH="$LD_LIBRARY_PATH"
+# The driver offers OpenGL 3.1; Unity games quit unless they see 3.2 or later.
+export MESA_GL_VERSION_OVERRIDE=3.3 MESA_GLSL_VERSION_OVERRIDE=330
+# the client does not load libXrandr itself and can crash without it
+export LD_PRELOAD=/usr/lib/aarch64-linux-gnu/libXrandr.so.2
+cd "$ROOT/steamrtarm64" || exit 1
+# exit code 42 means "I updated myself, start me again"
+while true; do
+  ./steam "$@"
+  rc=$?
+  [ "$rc" = 42 ] || exit "$rc"
+done
+"""
+
+DESKTOP = """[Desktop Entry]
+Type=Application
+Name=Steam (ARM64)
+Comment=Valve Steam client for ARM64
+Exec={home}/.local/bin/steam-arm
+Icon=applications-games
+Terminal=false
+Categories=Game;
+StartupWMClass=steam
+"""
+
+
+def say(text):
+    print(text, flush=True)
+
+
+def sudo(*cmd):
+    subprocess.run(["sudo", "-n", *cmd], check=True)
+
+
+def fetch(url):
+    request = urllib.request.Request(url, headers={"User-Agent": "steam-setup/1.0"})
+    return urllib.request.urlopen(request, timeout=300)
+
+
+def download(url, path, sha256):
+    say(f"    downloading {os.path.basename(path)[:50]}")
+    digest = hashlib.sha256()
+    with fetch(url) as reply, open(path, "wb") as target:
+        while chunk := reply.read(1 << 20):
+            digest.update(chunk)
+            target.write(chunk)
+    if digest.hexdigest() != sha256:
+        raise RuntimeError(f"checksum mismatch for {url}, not installing")
+
+
+def seed_package(manifest):
+    for block in re.findall(r"\{([^{}]*)\}", manifest):
+        fields = dict(re.findall(r'"([^"\n]+)"\s+"([^"\n]+)"', block))
+        name = fields.get("file", "")
+        if re.fullmatch(r"bins_linuxarm64_linuxarm64\.zip\.[0-9a-f]+", name):
+            return name, fields["sha2"]
+    raise RuntimeError("Valve's download list has changed; cannot find the client")
+
+
+def unpack(archive):
+    """Valve's zips use backslashes, which unzip keeps as part of the file name."""
+    with zipfile.ZipFile(archive) as z:
+        for info in z.infolist():
+            name = info.filename.replace("\\", "/")
+            parts = name.split("/")
+            if name.startswith("/") or ".." in parts:
+                raise RuntimeError(f"unsafe path in download: {name}")
+            if name.endswith("/"):
+                continue
+            path = os.path.join(ROOT, *parts)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as target:
+                target.write(z.read(info))
+
+
+def install_client(work):
+    if os.access(f"{ROOT}/steamrtarm64/steam", os.X_OK):
+        say("==> Steam client: already installed")
+        return
+    say("==> Steam client")
+    with fetch(f"{CDN}/{MANIFEST}") as reply:
+        name, sha256 = seed_package(reply.read().decode("utf-8", "replace"))
+    download(f"{CDN}/{name}", f"{work}/client.zip", sha256)
+    unpack(f"{work}/client.zip")
+    os.sync()
+    # the zip does not keep the executable bit; set last, it marks a complete unpack
+    for folder, _, files in os.walk(f"{ROOT}/steamrtarm64"):
+        for file in files:
+            path = os.path.join(folder, file)
+            with open(path, "rb") as f:
+                if f.read(4) in (b"\x7fELF", b"#!/b", b"#!/u"):
+                    os.chmod(path, 0o755)
+
+
+def install_runtime(work):
+    with fetch(f"{RUNTIME}/latest-public-stable.txt") as reply:
+        version = reply.read().decode().strip()
+    if not re.fullmatch(r"[0-9a-z.]+", version):
+        raise RuntimeError("unexpected runtime version")
+    stamp = f"{ROOT}/package/shimboot-runtime-version"
+    if os.path.exists(stamp):
+        say("==> Steam runtime: already installed")
+        return
+    say(f"==> Steam runtime {version}")
+    with fetch(f"{RUNTIME}/{version}/SHA256SUMS") as reply:
+        sums = dict(line.split(" *", 1)[::-1] for line in reply.read().decode().splitlines()
+                    if " *" in line)
+    download(f"{RUNTIME}/{version}/{RUNTIME_FILE}", f"{work}/runtime.tar.xz", sums[RUNTIME_FILE])
+    say("    unpacking")
+    subprocess.run(["tar", "-xJf", f"{work}/runtime.tar.xz", "-C", ROOT], check=True)
+    os.sync()
+    with open(stamp, "w") as f:
+        f.write(version + "\n")
+
+
+def install_guest(work):
+    if os.path.exists(GUEST_FILE):
+        say("==> PC game support files: already installed")
+    else:
+        say("==> PC game support files (1.4 GB)")
+        download(GUEST_URL, f"{work}/guest.sqsh", GUEST_SHA256)
+        sudo("install", "-d", "-m", "0755", os.path.dirname(GUEST_FILE))
+        sudo("chown", "root:root", f"{work}/guest.sqsh")
+        sudo("chmod", "0644", f"{work}/guest.sqsh")
+        os.sync()
+        sudo("mv", f"{work}/guest.sqsh", GUEST_FILE)
+    with open(f"{work}/unit", "w") as f:
+        f.write(f"""[Unit]
+Description=PC system files for Steam's FEX translator
+ConditionPathExists={GUEST_FILE}
+
+[Mount]
+What={GUEST_FILE}
+Where={GUEST_DIR}
+Type=squashfs
+Options=ro,loop,nodev,nosuid
+
+[Install]
+WantedBy=multi-user.target
+""")
+    sudo("install", "-d", "-m", "0755", GUEST_DIR)
+    sudo("install", "-m", "0644", f"{work}/unit", f"/etc/systemd/system/{GUEST_UNIT}")
+    sudo("systemctl", "daemon-reload")
+    sudo("systemctl", "enable", "--now", GUEST_UNIT)
+    if not os.path.exists(f"{GUEST_DIR}/graphics_provider.json"):
+        raise RuntimeError("the PC game support files did not mount")
+
+
+def link_libibus():
+    """The client wants libibus; borrow the copy inside the runtime."""
+    base = f"{ROOT}/steam-runtime-steamrt-arm64"
+    for folder, _, files in os.walk(base):
+        if folder.endswith("files/lib/aarch64-linux-gnu"):
+            for file in files:
+                if file.startswith("libibus-1.0.so.5."):
+                    os.makedirs(f"{ROOT}/lib/aarch64-linux-gnu", exist_ok=True)
+                    link = f"{ROOT}/lib/aarch64-linux-gnu/libibus-1.0.so.5"
+                    if not os.path.lexists(link):
+                        os.symlink(os.path.join(folder, file), link)
+                    return
+
+
+def main():
+    if os.geteuid() == 0:
+        sys.exit("Run this as the normal user, not root.")
+    if os.uname().machine != "aarch64":
+        sys.exit("This installer is for ARM64 only.")
+    say("==> System packages")
+    # without lsof the client runs but never shows a window
+    subprocess.run(["sudo", "-n", "apt-get", "update", "-qq"], check=False)
+    subprocess.run(["sudo", "-n", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install",
+                    "-y", "-qq", "libgtk2.0-0t64", "lsof", "zenity", "libxrandr2"], stdout=subprocess.DEVNULL, check=True)
+    os.makedirs(f"{ROOT}/package", exist_ok=True)
+    os.makedirs(f"{HOME}/.steam", exist_ok=True)
+    for name, target in (("steam", ROOT), ("root", ROOT), ("sdkarm64", f"{ROOT}/linuxarm64"),
+                         # games cannot reach Steam without the next two
+                         ("sdk64", f"{ROOT}/linux64"), ("sdk32", f"{ROOT}/linux32"),
+                         ("bin64", f"{ROOT}/ubuntu12_64"), ("bin32", f"{ROOT}/ubuntu12_32")):
+        if not os.path.lexists(f"{HOME}/.steam/{name}"):
+            os.symlink(target, f"{HOME}/.steam/{name}")
+    # Never write package/beta here: changing the channel makes Steam download
+    # and unpack itself all over again.
+
+    with tempfile.TemporaryDirectory(dir=ROOT, prefix=".new-") as work:
+        install_client(work)
+        install_runtime(work)
+        install_guest(work)
+    link_libibus()
+
+    os.makedirs(f"{HOME}/.local/bin", exist_ok=True)
+    os.makedirs(f"{HOME}/.local/share/applications", exist_ok=True)
+    with open(f"{HOME}/.local/bin/steam-arm", "w") as f:
+        f.write(LAUNCHER)
+    os.chmod(f"{HOME}/.local/bin/steam-arm", 0o755)
+    with open(f"{HOME}/.local/share/applications/steam-arm.desktop", "w") as f:
+        f.write(DESKTOP.format(home=HOME))
+    subprocess.run(["shimboot-desktop-icon", "steam-arm"], check=False)
+    os.sync()
+    say("\nDone. Open \"Steam (ARM64)\" from the app menu.")
+    say("The first start downloads about 500 MB more and can take 10 minutes or longer.")
+
+
+if __name__ == "__main__":
+    main()

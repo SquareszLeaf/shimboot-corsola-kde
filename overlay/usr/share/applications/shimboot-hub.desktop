@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Shimboot Hub
+Comment=System info, app installer and settings for this Shimboot system
+Exec=/usr/local/bin/shimboot-hub
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Settings;Utility;
+Keywords=shimboot;system;info;install;apps;gpu;mac;wifi;settings;
+StartupNotify=true
