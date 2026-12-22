@@ -4,6 +4,10 @@
   shimboot-update check     print the newest version if it is newer
   shimboot-update notify    the same, as a desktop notification (daily timer)
   shimboot-update install   download, verify and install it
+  shimboot-update channel [stable|nightly]   show or change which versions to get
+
+"stable" gets tested main versions. "nightly" also gets test builds, which are
+GitHub pre-releases with versions like 1.1.0-nightly.2.
 
 Only the kit's own system files change. Apps, games, settings and /home stay.
 """
@@ -19,9 +23,10 @@ import urllib.error
 import urllib.request
 
 REPO = "SquareszLeaf/shimboot-corsola-kde"
-API = os.environ.get("SHIMBOOT_UPDATE_API", f"https://api.github.com/repos/{REPO}/releases/latest")
+RELEASES = f"https://api.github.com/repos/{REPO}/releases"
 ASSET = "shimboot-update.tar.gz"
 VERSION_FILE = "/etc/shimboot-custom-version"
+CHANNEL_FILE = "/etc/shimboot-update-channel"
 
 
 def fetch(url, timeout=30):
@@ -30,8 +35,20 @@ def fetch(url, timeout=30):
 
 
 def parse(version):
-    match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", version.strip())
-    return tuple(int(n) for n in match.groups()) if match else (0, 0, 0)
+    """Sortable version; a nightly comes before the main version it leads to."""
+    match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)(?:-nightly\.(\d+))?", version.strip())
+    if not match:
+        return (0, 0, 0, 0, 0)
+    *main, nightly = match.groups()
+    return (*map(int, main), 0 if nightly else 1, int(nightly or 0))
+
+
+def channel():
+    try:
+        with open(CHANNEL_FILE) as f:
+            return "nightly" if f.read().strip() == "nightly" else "stable"
+    except OSError:
+        return "stable"
 
 
 def current():
@@ -45,8 +62,15 @@ def current():
 def newest():
     """The latest release as a dict, or None when this version is up to date."""
     try:
-        with fetch(API) as reply:
-            release = json.load(reply)
+        if channel() == "nightly":
+            with fetch(RELEASES + "?per_page=30") as reply:
+                found = [r for r in json.load(reply) if not r["draft"]]
+            if not found:
+                return None
+            release = max(found, key=lambda r: parse(r["tag_name"]))
+        else:  # GitHub leaves pre-releases out of this one
+            with fetch(RELEASES + "/latest") as reply:
+                release = json.load(reply)
     except urllib.error.HTTPError as exc:
         if exc.code == 404:  # nothing released yet
             return None
@@ -125,6 +149,14 @@ def notify(release):
 
 
 def main():
+    if sys.argv[1:2] == ["channel"]:
+        if len(sys.argv) == 3 and sys.argv[2] in ("stable", "nightly"):
+            subprocess.run(["sudo", "-n", "tee", CHANNEL_FILE], input=sys.argv[2] + "\n", text=True,
+                           stdout=subprocess.DEVNULL, check=True)
+        elif len(sys.argv) != 2:
+            sys.exit(__doc__)
+        print(channel())
+        return
     action = sys.argv[1] if len(sys.argv) == 2 else ""
     if action not in ("check", "notify", "install"):
         sys.exit(__doc__)

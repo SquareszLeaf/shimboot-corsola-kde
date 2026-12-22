@@ -1,7 +1,11 @@
 #!/bin/bash
 # Pack the update that `shimboot-update` downloads: out/shimboot-update.tar.gz.
-# To release: raise VERSION, run this, then
-#   gh release create "v$(cat VERSION)" out/shimboot-update.tar.gz --notes "..."
+# To release: set VERSION, run this, commit, push, then
+#   nightly (X.Y.Z-nightly.N):
+#     gh release create "v$(cat VERSION)" out/shimboot-update.tar.gz --prerelease --notes "..."
+#   main (X.Y.Z, tested, with a new image):
+#     gh release create "v$(cat VERSION)" out/shimboot-update.tar.gz --notes "..."
+# Never leave --prerelease out for a nightly: everyone would get it.
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p out

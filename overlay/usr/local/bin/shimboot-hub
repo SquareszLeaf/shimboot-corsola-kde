@@ -902,8 +902,26 @@ def main():
             def worker():
                 GLib.idle_add(show, *run(["/usr/local/bin/shimboot-update", "check"], timeout=40))
 
+            choice = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            choice.pack_start(make_label("Get", selectable=False), False, False, 0)
+            combo = Gtk.ComboBoxText()
+            combo.append("stable", "Main versions (tested, recommended)")
+            combo.append("nightly", "Nightly versions (newest features, may break)")
+            nightly = read_text("/etc/shimboot-update-channel") == "nightly"
+            combo.set_active_id("nightly" if nightly else "stable")
+            combo.connect("changed", self.action_update_channel)
+            # scrolling the page must not change it
+            combo.connect("scroll-event", lambda w, e: (w.stop_emission_by_name("scroll-event"), False)[1])
+            choice.pack_start(combo, False, False, 0)
+            box.pack_start(choice, False, False, 4)
+            if not nightly and "nightly" in version:
+                box.pack_start(make_label("You keep this nightly until a newer main version is out."), False, False, 0)
             threading.Thread(target=worker, daemon=True).start()
             return frame
+
+        def action_update_channel(self, combo):
+            run(["/usr/local/bin/shimboot-update", "channel", combo.get_active_id()], timeout=10)
+            GLib.idle_add(self._refresh_system_idle)
 
         def _card_game_mode(self):
             frame, box = make_card("Game Mode")

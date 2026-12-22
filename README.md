@@ -106,6 +106,10 @@ Never let the Chromebook take a ChromeOS update while relying on this (RO-firmwa
 
 ## Release notes
 
+### v1.1.0 (nightly)
+- Choose main or nightly versions in the Hub. Nightlies are GitHub pre-releases (`X.Y.Z-nightly.N`).
+- Experimental Vulkan in Android (PanVK, which Mesa does not consider finished on this GPU).
+
 ### v1.0.3
 - Android apps (Waydroid) from the Hub: GPU accelerated, with sound, internet and the F-Droid store. Optional, about 1 GB to download.
 

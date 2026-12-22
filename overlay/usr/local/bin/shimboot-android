@@ -33,7 +33,9 @@ prepare() {
   python3 -I - "$DATA" "$gpu" <<'PY'
 import configparser, os, sys
 data, gpu = sys.argv[1:]
-props = {"ro.hardware.gralloc": "gbm", "ro.hardware.egl": "mesa", "gralloc.gbm.device": gpu} if gpu else \
+props = {"ro.hardware.gralloc": "gbm", "ro.hardware.egl": "mesa", "gralloc.gbm.device": gpu,
+         # Mesa keeps Vulkan off on this GPU generation unless asked (barely tested)
+         "ro.hardware.vulkan": "panfrost", "debug.mesa.pan.i.want.a.broken.vulkan.driver": "1"} if gpu else \
         {"ro.hardware.gralloc": "default", "ro.hardware.egl": "swiftshader"}
 path = data + "/waydroid.cfg"
 cfg = configparser.ConfigParser()
@@ -44,7 +46,9 @@ for section in ("waydroid", "properties"):
 cfg["waydroid"].pop("drm_device", None)
 if gpu:
     cfg["waydroid"]["drm_device"] = gpu
-cfg["properties"].pop("gralloc.gbm.device", None)
+gpu_only = ("gralloc.gbm.device", "ro.hardware.vulkan", "debug.mesa.pan.i.want.a.broken.vulkan.driver")
+for key in gpu_only:
+    cfg["properties"].pop(key, None)
 cfg["properties"].update(props)
 with open(path + ".new", "w") as f:
     cfg.write(f)
@@ -52,7 +56,7 @@ os.replace(path + ".new", path)
 path = data + "/waydroid_base.prop"
 if os.path.exists(path):
     with open(path) as f:
-        lines = [l for l in f.read().splitlines() if l.split("=")[0] not in {*props, "gralloc.gbm.device"}]
+        lines = [l for l in f.read().splitlines() if l.split("=")[0] not in {*props, *gpu_only}]
     with open(path, "w") as f:
         f.write("\n".join(lines + [f"{k}={v}" for k, v in props.items()]) + "\n")
 # "waydroid init" already listed the wrong device for the container
