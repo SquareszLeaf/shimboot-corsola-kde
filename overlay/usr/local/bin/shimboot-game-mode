@@ -1,5 +1,6 @@
 #!/bin/bash
-# Game Mode: GPU at full speed, background services paused, Steam minimized.
+# Game Mode: GPU at full speed, background services paused, Android off, Steam
+# minimized.
 #   shimboot-game-mode on|off|toggle|status
 # Ends by itself at a restart: the flag is in /run, and shimboot-gpu-clock puts
 # the saved GPU speed back.
@@ -29,6 +30,11 @@ on() {
   for u in $stopped; do
     case "$u" in user:*) systemctl --user stop "${u#user:}" ;; *) sudo -n systemctl stop "$u" ;; esac
   done 2>/dev/null
+  # Android takes some 800 MB. It stays off afterwards; the Hub opens it again.
+  local android=""
+  if [ -e /sys/class/net/waydroid0 ]; then
+    timeout 80 shimboot-android stop >/dev/null 2>&1 && android=" Android was turned off."
+  fi
   # minimize Steam's own windows; it uses a lot of CPU while visible
   local js id
   js=$(mktemp --suffix=.js)
@@ -44,7 +50,7 @@ on() {
   local tip="" mb
   mb=$(ps -eo rss,comm | awk '$2 ~ /^chrom/{s+=$1} END{print int(s/1024)}')
   [ "$mb" -gt 300 ] && tip=" Closing your browser would free more."
-  note "Game Mode is on" "GPU at full speed, $(available) MB of memory free (was $before).$tip"
+  note "Game Mode is on" "GPU at full speed, $(available) MB of memory free (was $before).$android$tip"
 }
 
 off() {

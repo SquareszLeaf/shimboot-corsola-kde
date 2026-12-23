@@ -110,6 +110,9 @@ Never let the Chromebook take a ChromeOS update while relying on this (RO-firmwa
 - Choose main or nightly versions in the Hub. Nightlies are GitHub pre-releases (`X.Y.Z-nightly.N`).
 - Experimental Vulkan in Android (PanVK, which Mesa does not consider finished on this GPU).
 - Android shows its on-screen keyboard only while the screen is folded.
+- DirectX games in Steam use the GPU (through OpenGL) instead of the processor. Some still fail: ROUNDS crashes in a match because the driver has no compute shaders for it.
+- A notification while a Windows game loads.
+- Game Mode turns Android off; compressed swap grew from 1x to 1.75x the RAM.
 
 ### v1.0.3
 - Android apps (Waydroid) from the Hub: GPU accelerated, with sound, internet and the F-Droid store. Optional, about 1 GB to download.

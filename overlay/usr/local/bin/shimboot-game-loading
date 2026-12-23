@@ -1,0 +1,20 @@
+#!/bin/bash
+# Say that a Windows game is loading: Proton can take minutes to open a window
+# from an SD card, and Steam shows nothing meanwhile.
+#   shimboot-game-loading <pid of the Steam launcher>   (ends together with it)
+set -u
+PID=${1:?launcher pid missing}
+S="$HOME/.local/share/Steam"
+LOG="$S/logs/gameprocess_log.txt"
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/shimboot-game-loading.lock"
+flock -n 9 || exit 0
+
+tail -n 0 -F --pid="$PID" "$LOG" 2>/dev/null | while IFS= read -r line; do
+  # only the first process of a launch carries the whole command line
+  [[ $line =~ AppID\ ([0-9]+)\ adding\ PID.*/proton\ waitforexitandrun ]] || continue
+  name=$(sed -nE 's/^[[:space:]]*"name"[[:space:]]+"(.*)"$/\1/p' "$S/steamapps/appmanifest_${BASH_REMATCH[1]}.acf" 2>/dev/null | head -1)
+  gdbus call --session --dest org.freedesktop.Notifications --object-path /org/freedesktop/Notifications \
+    --method org.freedesktop.Notifications.Notify "Steam" 0 input-gaming "${name:-Your game} is loading" \
+    "Windows games can take up to 5 minutes to open, longest the first time. No need to press Play again." \
+    '[]' '{}' 20000 >/dev/null 2>&1
+done

@@ -25,6 +25,13 @@ find etc usr -type f ! -name .DS_Store -print0 | while IFS= read -r -d '' f; do
 done
 cd /
 
+# Compressed swap in memory: room for 1.75x the RAM. Idle data shrinks to about
+# a third, and games filled the default size. Takes effect at the next start.
+if [ -f /etc/default/zramswap ]; then
+  sed -i -E '/^(ALGO|PERCENT)=/d' /etc/default/zramswap
+  printf 'ALGO=lzo\nPERCENT=175\n' >> /etc/default/zramswap
+fi
+
 for unit in systemd-timesyncd sddm shimboot-autogrow shimboot-flathub shimboot-gpu-fix \
             shimboot-gpu-clock shimboot-audio-fix shimboot-sleep-fix shimboot-tablet-mode; do
   systemctl enable "$unit.service" 2>&1 | grep -v "^Synchronizing\|^Executing" || true
@@ -41,6 +48,10 @@ if [ "$UPDATE" = --update ]; then
       iio-sensor-proxy maliit-keyboard || echo "Could not install the tablet mode packages (iio-sensor-proxy, maliit-keyboard)"
   fi
   systemctl restart shimboot-tablet-mode.service || true
+  # the Steam start script lives in the home folder; bring it up to date
+  if [ -f /home/user/.local/bin/steam-arm ]; then
+    runuser -u user -- env HOME=/home/user /usr/local/bin/shimboot-steam --launcher || true
+  fi
   sysctl -q -p /etc/sysctl.d/90-shimboot-performance.conf || true
   # pick up a new version of the speed service (it keeps the chosen speed)
   systemctl restart shimboot-gpu-clock.service || true

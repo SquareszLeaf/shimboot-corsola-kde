@@ -2,6 +2,7 @@
 """Set up Valve's native ARM64 Steam client on this Shimboot system.
 
 Run as the desktop user (Shimboot Hub does). Safe to run again.
+With --launcher it only rewrites the start script (updates use this).
 This is the client Valve ships for ARM SteamOS: it downloads from Valve's own
 servers, verifies checksums, and updates itself on first start. Most Steam
 games are x86 and are not covered by this.
@@ -34,11 +35,15 @@ LAUNCHER = """#!/bin/bash
 # Valve's ARM64 Steam client (installed by shimboot-steam)
 ROOT="$HOME/.local/share/Steam"
 RT="$ROOT/steam-runtime-steamrt-arm64"
+command -v shimboot-game-loading >/dev/null && shimboot-game-loading $$ &
 export LD_LIBRARY_PATH="$ROOT/steamrtarm64:$ROOT/lib/aarch64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PATH="$RT/bin:$PATH"
 export SYSTEM_PATH="$PATH" SYSTEM_LD_LIBRARY_PATH="$LD_LIBRARY_PATH"
 # The driver offers OpenGL 3.1; Unity games quit unless they see 3.2 or later.
 export MESA_GL_VERSION_OVERRIDE=3.3 MESA_GLSL_VERSION_OVERRIDE=330
+# Proton turns DirectX into Vulkan 1.3, which this GPU's driver lacks, and then
+# silently draws on the processor. Turn it into OpenGL instead.
+export PROTON_USE_WINED3D=1
 # the client does not load libXrandr itself and can crash without it
 export LD_PRELOAD=/usr/lib/aarch64-linux-gnu/libXrandr.so.2
 cd "$ROOT/steamrtarm64" || exit 1
@@ -198,11 +203,24 @@ def link_libibus():
                     return
 
 
+def write_launcher():
+    path = f"{HOME}/.local/bin/steam-arm"
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    # replace, never edit in place: bash may be running the old one
+    with open(path + ".new", "w") as f:
+        f.write(LAUNCHER)
+    os.chmod(path + ".new", 0o755)
+    os.replace(path + ".new", path)
+
+
 def main():
     if os.geteuid() == 0:
         sys.exit("Run this as the normal user, not root.")
     if os.uname().machine != "aarch64":
         sys.exit("This installer is for ARM64 only.")
+    if sys.argv[1:] == ["--launcher"]:
+        write_launcher()
+        return
     say("==> System packages")
     # without lsof the client runs but never shows a window
     subprocess.run(["sudo", "-n", "apt-get", "update", "-qq"], check=False)
@@ -225,11 +243,8 @@ def main():
         install_guest(work)
     link_libibus()
 
-    os.makedirs(f"{HOME}/.local/bin", exist_ok=True)
+    write_launcher()
     os.makedirs(f"{HOME}/.local/share/applications", exist_ok=True)
-    with open(f"{HOME}/.local/bin/steam-arm", "w") as f:
-        f.write(LAUNCHER)
-    os.chmod(f"{HOME}/.local/bin/steam-arm", 0o755)
     with open(f"{HOME}/.local/share/applications/steam-arm.desktop", "w") as f:
         f.write(DESKTOP.format(home=HOME))
     subprocess.run(["shimboot-desktop-icon", "steam-arm"], check=False)

@@ -930,7 +930,7 @@ def main():
                 "On: the GPU is at full speed, background services are paused and Steam is minimized. "
                 "It turns off by itself when you restart."
                 if active else
-                "Turns the GPU up to full speed, pauses background services and minimizes Steam "
+                "Turns the GPU up to full speed, pauses background services, turns Android off and minimizes Steam "
                 "to leave more memory for the game. Also in the app menu."
             ), False, False, 0)
             box.pack_start(button(
@@ -943,7 +943,7 @@ def main():
 
         def action_game_mode(self):
             def worker():
-                run(["/usr/local/bin/shimboot-game-mode", "toggle"], timeout=40)
+                run(["/usr/local/bin/shimboot-game-mode", "toggle"], timeout=120)
                 GLib.idle_add(self._refresh_system_idle)
 
             threading.Thread(target=worker, daemon=True).start()
