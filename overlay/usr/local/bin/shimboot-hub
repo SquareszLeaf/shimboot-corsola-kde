@@ -854,6 +854,7 @@ def main():
             clear_box(self.system_content)
             self.system_content.pack_start(self._card_update(), False, False, 0)
             self.system_content.pack_start(self._card_game_mode(), False, False, 0)
+            self.system_content.pack_start(self._card_fix(), False, False, 0)
             self.system_content.pack_start(self._card_device(), False, False, 0)
             self.system_content.pack_start(self._card_gpu(), False, False, 0)
             self.system_content.pack_start(self._card_storage(), False, False, 0)
@@ -947,6 +948,20 @@ def main():
                 GLib.idle_add(self._refresh_system_idle)
 
             threading.Thread(target=worker, daemon=True).start()
+
+        def _card_fix(self):
+            frame, box = make_card("Something not working?")
+            box.pack_start(make_label(
+                "Checks sound, internet, graphics, memory, the card, installed software and Steam, "
+                "repairs what it safely can and tells you what is left. Your files and games are not touched."
+            ), False, False, 0)
+            box.pack_start(button(
+                "Fix problems", "applications-utilities-symbolic",
+                on_click=lambda: self._show_task(
+                    "Fix problems", ["/usr/local/bin/shimboot-fix"],
+                    on_done=lambda ok: self.refresh_system()),
+            ), False, False, 4)
+            return frame
 
         def _card_device(self):
             frame, box = make_card("Device")

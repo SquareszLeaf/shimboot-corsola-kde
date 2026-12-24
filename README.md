@@ -113,6 +113,8 @@ Never let the Chromebook take a ChromeOS update while relying on this (RO-firmwa
 - DirectX games in Steam use the GPU (through OpenGL) instead of the processor. Some still fail: ROUNDS crashes in a match because the driver has no compute shaders for it.
 - A notification while a Windows game loads.
 - Game Mode turns Android off; compressed swap grew from 1x to 1.75x the RAM.
+- "Fix problems" in the Hub (`shimboot-fix`): checks sound, internet, graphics, memory, the card, packages and Steam, repairs what is safe, and explains the last game crash.
+- Shorter startup: the sound and GPU fixes no longer flush the whole card before the login screen.
 
 ### v1.0.3
 - Android apps (Waydroid) from the Hub: GPU accelerated, with sound, internet and the F-Droid store. Optional, about 1 GB to download.

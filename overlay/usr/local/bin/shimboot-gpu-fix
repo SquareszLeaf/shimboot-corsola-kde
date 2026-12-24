@@ -21,7 +21,8 @@ if [ -e "$GUARD" ] && [ "${1:-}" = --boot ]; then
   rm -f "$GUARD"
   exit 0
 fi
-touch "$GUARD"; sync
+# save only this file: a full sync takes seconds on an SD card during startup
+touch "$GUARD"; sync "$GUARD"
 
 d=$(driver)
 [ -n "$d" ] && echo "$DEV" > "$SYS/drivers/$d/unbind" 2>>"$LOG"
@@ -34,8 +35,9 @@ if ! grep -q '^shimboot_gpu ' /proc/modules; then
 fi
 echo > "$SYS/devices/$DEV/driver_override"
 [ "$(driver)" = panfrost ] || echo "$DEV" > "$SYS/drivers/panfrost/bind" 2>>"$LOG"
-sleep 1
-rm -f "$GUARD"; sync
+for _ in $(seq 20); do [ "$(driver)" = panfrost ] && break; sleep 0.1; done
+# keep the guard a little longer to catch a late crash, without delaying the desktop
+( sleep 5; rm -f "$GUARD"; sync /var/lib ) >/dev/null 2>&1 &
 if [ "$(driver)" = panfrost ]; then
   log "SUCCESS: panfrost bound to $DEV"
   # at boot, systemd starts the speed service after this one by itself

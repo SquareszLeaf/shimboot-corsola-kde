@@ -22,10 +22,12 @@ if [ -e "$GUARD" ]; then
   log "SKIPPED: the previous attempt did not finish. It will be tried again next boot."
   rm -f "$GUARD"; exit 0
 fi
-touch "$GUARD"; sync
+# save only this file: a full sync takes seconds on an SD card during startup
+touch "$GUARD"; sync "$GUARD"
 insmod "$KO" 2>>"$LOG" || { log "FAILED: could not load $KO (different shim kernel?)"; rm -f "$GUARD"; exit 1; }
 [ -e "$DRV/sound" ] || echo sound > "$DRV/bind" 2>>"$LOG"
-sleep 3
-rm -f "$GUARD"; sync
+for _ in $(seq 30); do [ -e "$DRV/sound" ] && break; sleep 0.1; done
+# keep the guard a little longer to catch a late crash, without delaying the desktop
+( sleep 5; rm -f "$GUARD"; sync /var/lib ) >/dev/null 2>&1 &
 [ -e "$DRV/sound" ] && { log "SUCCESS: $(sed -n 1p /proc/asound/cards)"; exit 0; }
 log "FAILED: sound card did not start (see dmesg)"; exit 1

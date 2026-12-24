@@ -1,0 +1,147 @@
+#!/bin/bash
+# Check the usual trouble spots and repair what is safe to repair.
+# Run as the desktop user (Shimboot Hub does). One plain line per check:
+#   OK = fine, FIXED = repaired now, YOU = needs the user.
+#   shimboot-fix [--check]     --check only looks and changes nothing
+set -u
+export LC_ALL=C XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+[ "$(id -u)" != 0 ] || { echo "Run this as the normal user, not root."; exit 1; }
+LOOK=""; [ "${1:-}" = --check ] && LOOK=1
+FIXED=0; TODO=0
+ok()    { echo "OK      $1"; }
+fixed() { echo "FIXED   $1"; FIXED=$((FIXED + 1)); }
+you()   { echo "YOU     $1"; TODO=$((TODO + 1)); }
+root()  { timeout "${T:-60}" sudo -n "$@" >/dev/null 2>&1; }
+# repair <what is wrong> <text when repaired> <text when not> <test command> -- <repair command...>
+repair() {
+  local wrong=$1 good=$2 bad=$3 test=$4; shift 5
+  [ -n "$LOOK" ] && { you "$wrong (not repaired, only looking)"; return 1; }
+  "$@" >/dev/null 2>&1
+  for _ in 1 2 3 4 5 6 7 8; do eval "$test" && { fixed "$good"; return 0; }; sleep 1; done
+  you "$bad"; return 1
+}
+
+echo "Checking your Chromebook. This takes up to a minute."
+echo
+
+# ----- card -----
+free_mb() { df -Pm / | awk 'NR==2{print $4}'; }
+KLOG=$(sudo -n dmesg 2>/dev/null)
+if findmnt -no OPTIONS / | grep -qE '(^|,)ro(,|$)'; then
+  you "Card: it switched to read-only to protect your files. Copy important files off it, then restart."
+elif grep -qE 'I/O error, dev sd|EXT4-fs error' <<<"$KLOG"; then
+  you "Card: there were read or write errors since startup. Copy important files off it; the card or its adapter may be failing."
+elif [ "$(free_mb)" -lt 1500 ]; then
+  clean() { T=120 root apt-get clean; root journalctl --vacuum-size=50M; }
+  before=$(free_mb); [ -n "$LOOK" ] || clean
+  if [ "$(free_mb)" -ge 1500 ]; then fixed "Card: it was almost full. Removed $(( $(free_mb) - before )) MB of leftover downloads and old logs."
+  else you "Card: only $(free_mb) MB free. Remove a game or app you no longer use."; fi
+else
+  ok "Card: no errors, $(( $(free_mb) / 1024 )) GB free"
+fi
+
+# ----- memory -----
+if grep -q '^/dev/zram' /proc/swaps; then ok "Memory: compressed swap is on"
+else repair "Memory: compressed swap is off" "Memory: turned compressed swap back on" \
+  "Memory: compressed swap did not start. Restart the Chromebook." \
+  "grep -q '^/dev/zram' /proc/swaps" -- root systemctl restart zramswap.service; fi
+
+# ----- graphics -----
+gpu=$(basename "$(readlink /sys/bus/platform/devices/13040000.mali/driver 2>/dev/null)" 2>/dev/null)
+if [ ! -e /sys/bus/platform/devices/13040000.mali ]; then ok "Graphics: not this kit's GPU, skipped"
+elif [ "$gpu" != panfrost ]; then
+  if [ -e /etc/shimboot-gpu-fix.enabled ]; then you "Graphics: the GPU did not start. Restart the Chromebook."
+  else you "Graphics: the GPU is turned off. In the Hub, tick \"Use Panfrost at every boot\" and restart."; fi
+elif grep -qiE 'gpu sched timeout|js fault' <<<"$KLOG"; then
+  you "Graphics: the GPU works, but it had errors since startup. If things look wrong, restart, and pick a lower GPU speed if it keeps happening."
+else ok "Graphics: the GPU is working"; fi
+
+# ----- sound -----
+if ! grep -q '\[' /proc/asound/cards 2>/dev/null; then
+  # starting the sound card twice can crash the kernel, so never retry here
+  you "Sound: the sound card did not start. Restart the Chromebook."
+else
+  sound() { timeout 5 pactl info >/dev/null 2>&1 && timeout 5 pactl list short sinks 2>/dev/null | grep -qv auto_null; }
+  if ! sound; then
+    repair "Sound: the sound service is not answering" "Sound: restarted the sound service" \
+      "Sound: still not working. Restart the Chromebook." sound -- \
+      timeout 30 systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service
+  elif timeout 5 pactl get-sink-mute @DEFAULT_SINK@ 2>/dev/null | grep -q yes; then
+    you "Sound: it works, but it is muted. Click the speaker icon in the bar to unmute."
+  else ok "Sound: working (headphones or HDMI; the built-in speakers are not supported yet)"; fi
+fi
+
+# ----- internet -----
+online() { python3 -I -c 'import urllib.request as u; u.urlopen("http://deb.debian.org/", timeout=6)' 2>/dev/null; }
+if online; then ok "Internet: connected"
+elif [ "$(nmcli radio wifi 2>/dev/null)" = disabled ]; then
+  repair "Internet: Wi-Fi is turned off" "Internet: turned Wi-Fi back on" \
+    "Internet: Wi-Fi is on now. Pick your network from the icon in the bar." online -- nmcli radio wifi on
+elif nmcli -t -f TYPE,STATE device 2>/dev/null | grep -qE '^(wifi|ethernet):connected$'; then
+  you "Internet: connected to the network, but websites do not answer. Open a browser in case it wants you to sign in, or check the router."
+else
+  repair "Internet: not connected" "Internet: reconnected" \
+    "Internet: not connected. Pick your network from the Wi-Fi icon in the bar." online -- root systemctl restart NetworkManager.service
+fi
+
+# ----- clock (a wrong one breaks websites and updates) -----
+synced() { [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = yes ]; }
+if synced; then ok "Clock: set from the internet"
+else repair "Clock: not set from the internet yet" "Clock: set it from the internet" \
+  "Clock: could not set it. Connect to the internet and try again." synced -- root systemctl restart systemd-timesyncd.service; fi
+
+# ----- installed software -----
+if pgrep -x 'apt|apt-get|dpkg|packagekitd' >/dev/null && ! sudo -n flock -n /var/lib/dpkg/lock-frontend true 2>/dev/null; then
+  ok "Software: something is being installed right now, skipped"
+else
+  healthy() { local a; a=$(sudo -n dpkg --audit 2>/dev/null) && [ -z "$a" ] && sudo -n apt-get check >/dev/null 2>&1; }
+  # --no-remove: never let a repair uninstall anything
+  mend() { T=300 root env DEBIAN_FRONTEND=noninteractive dpkg --configure -a --force-confold
+           T=300 root env DEBIAN_FRONTEND=noninteractive apt-get install -f -y --no-remove; }
+  if healthy; then ok "Software: nothing half-installed"
+  else repair "Software: an install was interrupted" "Software: finished an interrupted install" \
+    "Software: an install is broken. Create an issue and include the Diagnostics report." healthy -- mend; fi
+fi
+
+# ----- this kit's own services -----
+broken=$(systemctl list-units --failed --plain --no-legend 'shimboot-*' 2>/dev/null | awk '{print $1}' | grep -vE 'audio-fix|gpu-fix')
+if [ -z "$broken" ]; then ok "Shimboot services: all fine"
+else
+  again() { local u; for u in $broken; do root systemctl restart "$u"; done; }
+  fine() { local u; for u in $broken; do systemctl is-failed -q "$u" && return 1; done; return 0; }
+  repair "Shimboot services: stopped: $(echo $broken)" "Shimboot services: restarted $(echo $broken)" \
+    "Shimboot services: $(echo $broken) keeps failing. Update in the Hub, then restart." fine -- again
+fi
+
+# ----- Steam -----
+S="$HOME/.local/share/Steam"
+if [ -x "$HOME/.local/bin/steam-arm" ]; then
+  mounted() { [ -e /usr/share/guestos/fex-mesa/graphics_provider.json ]; }
+  current() { grep -q '^export PROTON_USE_WINED3D=1' "$HOME/.local/bin/steam-arm"; }
+  mend() { root systemctl start 'usr-share-guestos-fex\x2dmesa.mount'; shimboot-steam --launcher; }
+  if mounted && current; then ok "Steam: set up correctly"
+  else repair "Steam: part of the setup is missing" "Steam: repaired the setup. Close Steam and open it again." \
+    "Steam: install it again in the Hub. Your games stay." "mounted && current" -- mend; fi
+
+  # why did the last Unity game crash? Only recent ones, newest first.
+  log=$(find "$S"/steamapps/compatdata/*/pfx/drive_c/users/steamuser/AppData/LocalLow -name Player.log -mmin -1440 \
+        -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-)
+  if [ -n "$log" ] && grep -q 'Crash!!!' "$log"; then
+    id=${log#*/compatdata/}; id=${id%%/*}
+    name=$(sed -nE 's/^[[:space:]]*"name"[[:space:]]+"(.*)"$/\1/p' "$S/steamapps/appmanifest_$id.acf" 2>/dev/null | head -1)
+    if grep -q "compute isn't supported" "$log"; then
+      why="it needs a graphics feature (compute) that this Chromebook's driver does not have. No setting fixes that."
+    elif grep -qiE 'out of memory|could not allocate memory' "$log"; then
+      why="it ran out of memory. Use Game Mode and close the browser first."
+    elif grep -q 'Renderer:.*llvmpipe' "$log"; then
+      why="it was not using the GPU. Close Steam, open it again and retry."
+    else why="its log does not say why."; fi
+    you "Last game crash (${name:-game $id}): $why"
+  fi
+fi
+
+echo
+if [ "$FIXED" = 0 ] && [ "$TODO" = 0 ]; then echo "Everything looks fine."
+else echo "Repaired: $FIXED. Needs you: $TODO."; fi
+echo "Still stuck? Create an issue for support, with the report from the Diagnostics page."
+exit 0
