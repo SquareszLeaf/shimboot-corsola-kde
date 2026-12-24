@@ -1,0 +1,24 @@
+<?xml version="1.0"?>
+<labwc_config>
+  <core><decoration>server</decoration><gap>0</gap></core>
+  <focus><followMouse>no</followMouse></focus>
+  <keyboard>
+    <keybind key="A-F4"><action name="Close"/></keybind>
+    <keybind key="A-Tab"><action name="NextWindow"/></keybind>
+    <!-- Search + Esc closes the running app and returns to the menu -->
+    <keybind key="W-Escape"><action name="Execute" command="shimboot-console close"/></keybind>
+    <keybind key="XF86PowerOff"><action name="Execute" command="shimboot-console power-menu"/></keybind>
+    <keybind key="XF86AudioRaiseVolume"><action name="Execute" command="shimboot-console volume +5"/></keybind>
+    <keybind key="XF86AudioLowerVolume"><action name="Execute" command="shimboot-console volume -5"/></keybind>
+    <keybind key="XF86AudioMute"><action name="Execute" command="shimboot-console volume mute"/></keybind>
+    <keybind key="XF86MonBrightnessUp"><action name="Execute" command="shimboot-console brightness +10"/></keybind>
+    <keybind key="XF86MonBrightnessDown"><action name="Execute" command="shimboot-console brightness -10"/></keybind>
+  </keyboard>
+  <windowRules>
+    <windowRule identifier="shimboot-console-menu" serverDecoration="no" skipTaskbar="yes"/>
+    <windowRule identifier="com.moonlight_stream.Moonlight" serverDecoration="no"><action name="Maximize"/></windowRule>
+    <windowRule identifier="steam*" serverDecoration="no"/>
+    <windowRule identifier="systemsettings"><action name="Maximize"/></windowRule>
+    <windowRule identifier="org.kde.systemsettings"><action name="Maximize"/></windowRule>
+  </windowRules>
+</labwc_config>

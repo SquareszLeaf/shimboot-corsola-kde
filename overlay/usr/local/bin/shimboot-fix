@@ -62,13 +62,17 @@ if ! grep -q '\[' /proc/asound/cards 2>/dev/null; then
   you "Sound: the sound card did not start. Restart the Chromebook."
 else
   sound() { timeout 5 pactl info >/dev/null 2>&1 && timeout 5 pactl list short sinks 2>/dev/null | grep -qv auto_null; }
-  if ! sound; then
+  # with nothing plugged in there is no output at all; that is not a fault
+  unplugged() { timeout 5 pactl info >/dev/null 2>&1 && timeout 5 pactl list cards 2>/dev/null | grep -q 'Name: alsa_card.platform-sound'; }
+  if ! sound && unplugged; then
+    ok "Sound: ready, but nothing is plugged in. Use headphones, Bluetooth or HDMI (the built-in speakers are not supported yet)."
+  elif ! sound; then
     repair "Sound: the sound service is not answering" "Sound: restarted the sound service" \
       "Sound: still not working. Restart the Chromebook." sound -- \
       timeout 30 systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service
   elif timeout 5 pactl get-sink-mute @DEFAULT_SINK@ 2>/dev/null | grep -q yes; then
     you "Sound: it works, but it is muted. Click the speaker icon in the bar to unmute."
-  else ok "Sound: working (headphones or HDMI; the built-in speakers are not supported yet)"; fi
+  else ok "Sound: working (headphones, Bluetooth or HDMI; the built-in speakers are not supported yet)"; fi
 fi
 
 # ----- internet -----

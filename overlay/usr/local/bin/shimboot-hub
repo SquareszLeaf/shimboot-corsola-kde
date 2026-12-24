@@ -854,6 +854,7 @@ def main():
             clear_box(self.system_content)
             self.system_content.pack_start(self._card_update(), False, False, 0)
             self.system_content.pack_start(self._card_game_mode(), False, False, 0)
+            self.system_content.pack_start(self._card_console(), False, False, 0)
             self.system_content.pack_start(self._card_fix(), False, False, 0)
             self.system_content.pack_start(self._card_device(), False, False, 0)
             self.system_content.pack_start(self._card_gpu(), False, False, 0)
@@ -948,6 +949,34 @@ def main():
                 GLib.idle_add(self._refresh_system_idle)
 
             threading.Thread(target=worker, daemon=True).start()
+
+        def _card_console(self):
+            frame, box = make_card("Console Mode (experimental)")
+            box.pack_start(make_label(
+                "A full-screen gaming menu instead of the desktop, for a controller or keyboard: stream "
+                "games from your PC, Steam, emulators and a small system monitor. The desktop is closed "
+                "meanwhile, which leaves more memory for games. A restart always brings the desktop back."
+            ), False, False, 0)
+            box.pack_start(button(
+                "Start Console Mode", "input-gaming-symbolic", on_click=self.action_console,
+            ), False, False, 4)
+            return frame
+
+        def action_console(self):
+            dialog = Gtk.MessageDialog(
+                transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
+                buttons=Gtk.ButtonsType.OK_CANCEL, text="Start Console Mode?")
+            dialog.format_secondary_text("This closes the desktop and every open app. Save your work first.")
+            answer = dialog.run()
+            dialog.destroy()
+            if answer != Gtk.ResponseType.OK:
+                return False
+            start = lambda ok=True: ok and subprocess.Popen(["/usr/local/bin/shimboot-console", "start"])
+            if run(["/usr/local/bin/shimboot-console", "ready"])[0] == 0:
+                start()
+            else:
+                self._show_task("Installing Console Mode", ["/usr/local/bin/shimboot-console", "setup"], on_done=start)
+            return False
 
         def _card_fix(self):
             frame, box = make_card("Something not working?")
@@ -1736,6 +1765,8 @@ def main():
 
     win = HubWindow()
     win.show_all()
+    if "--console" in sys.argv:
+        GLib.idle_add(win.action_console)
     Gtk.main()
     return 0
 

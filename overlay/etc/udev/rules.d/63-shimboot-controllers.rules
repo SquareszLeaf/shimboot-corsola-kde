@@ -1,0 +1,4 @@
+# Let games talk to PlayStation controllers directly. This kernel has no
+# driver for the PS5 one, but Moonlight, Steam and emulators bring their own.
+KERNEL=="hidraw*", ATTRS{idVendor}=="054c", MODE="0660", GROUP="input", TAG+="uaccess"
+KERNEL=="hidraw*", KERNELS=="*054C:*", MODE="0660", GROUP="input", TAG+="uaccess"

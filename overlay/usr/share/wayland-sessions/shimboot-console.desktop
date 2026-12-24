@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Console Mode
+Comment=Full-screen gaming menu without the KDE desktop
+Exec=/usr/local/bin/shimboot-console session
+TryExec=/usr/bin/labwc
+DesktopNames=labwc

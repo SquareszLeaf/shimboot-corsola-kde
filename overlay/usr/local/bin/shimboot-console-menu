@@ -1,0 +1,602 @@
+#!/usr/bin/python3 -I
+"""The full-screen menu of Console Mode, with a small system monitor.
+
+Works with a controller, keyboard, touchpad and touch. Hold the controller's
+home button for 2 seconds, or press Search + Esc, to close the running app.
+"""
+import array
+import fcntl
+import glob
+import os
+import signal
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+import gi
+
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
+
+try:
+    gi.require_version("GtkLayerShell", "0.1")
+    from gi.repository import GtkLayerShell
+except (ImportError, ValueError):
+    GtkLayerShell = None
+
+HOME = os.path.expanduser("~")
+CONSOLE = "/usr/local/bin/shimboot-console"
+OVERLAY_FLAG = f"{HOME}/.config/shimboot-console-overlay"
+MOONLIGHT = "com.moonlight_stream.Moonlight"
+MOONLIGHT_CONF = f"{HOME}/.var/app/{MOONLIGHT}/config/Moonlight Game Streaming Project/Moonlight.conf"
+# (Flatpak id, name, what it plays, download, arguments)
+EMULATORS = [
+    ("org.libretro.RetroArch", "RetroArch", "NES, SNES, Game Boy, GBA, Genesis", "420 MB", ["-f"]),
+    ("org.duckstation.DuckStation", "DuckStation", "PlayStation 1", "100 MB", ["-bigpicture", "-fullscreen"]),
+    ("org.ppsspp.PPSSPP", "PPSSPP", "PSP", "30 MB", ["--fullscreen"]),
+    ("net.kuribo64.melonDS", "melonDS", "Nintendo DS", "5 MB", []),
+    ("com.github.Rosalie241.RMG", "RMG", "Nintendo 64, some games", "55 MB", []),
+    ("org.flycast.Flycast", "Flycast", "Dreamcast, some games", "15 MB", []),
+]
+
+CSS = b"""
+window { background: #12151a; color: #e8ebf0; font-size: 17px; }
+.title { font-size: 28px; font-weight: 600; }
+.dim { color: #98a1ae; font-size: 15px; }
+.tile { background: #1f252d; border: 3px solid #1f252d; border-radius: 10px; padding: 18px;
+        box-shadow: none; text-shadow: none; color: #e8ebf0; }
+.tile:hover { background: #28303a; border-color: #28303a; }
+.tile:focus { background: #2b3a4e; border-color: #7fb4ff; outline: none; }
+.tile .name { font-size: 20px; font-weight: 600; }
+.bar { background: #1a1f26; padding: 10px 28px; font-size: 15px; }
+textview, textview text { background: #1a1f26; color: #e8ebf0; font-size: 16px; }
+.overlay { background: rgba(18, 21, 26, 0.8); color: #e8ebf0; font-size: 13px; padding: 3px 9px; }
+"""
+
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def installed(app):
+    return os.path.isdir(f"/var/lib/flatpak/app/{app}") or os.path.isdir(f"{HOME}/.local/share/flatpak/app/{app}")
+
+
+class Monitor:
+    """Everything comes from /proc and /sys, so reading it costs almost nothing."""
+
+    def __init__(self):
+        self.last = (0, 0)
+        zones = {read(z + "/type"): z + "/temp" for z in glob.glob("/sys/class/thermal/thermal_zone*")}
+        self.heat = zones.get("soc_max")
+        self.battery = next((p for p in glob.glob("/sys/class/power_supply/sbs-*")), None)
+        self.sample()
+
+    def sample(self):
+        numbers = [int(n) for n in read("/proc/stat").split("\n", 1)[0].split()[1:9]]
+        total, idle = sum(numbers), numbers[3] + numbers[4]
+        span = total - self.last[0]
+        cpu = 100 * (1 - (idle - self.last[1]) / span) if span else 0
+        self.last = (total, idle)
+        mem = {k: int(v.split()[0]) for k, v in (l.split(":", 1) for l in read("/proc/meminfo").splitlines())}
+        used = (mem["MemTotal"] - mem["MemAvailable"]) / 1048576
+        out = [("CPU", f"{cpu:.0f}%"), ("RAM", f"{used:.1f} of {mem['MemTotal'] / 1048576:.1f} GB")]
+        swap = (mem["SwapTotal"] - mem["SwapFree"]) / 1048576
+        if swap >= 0.1:
+            out.append(("Swap", f"{swap:.1f} GB"))
+        mhz = read("/sys/module/shimboot_gpuclk/parameters/mhz")
+        if mhz.isdigit():
+            out.append(("GPU", f"{mhz} MHz"))
+        heat = read(self.heat) if self.heat else ""
+        if heat.isdigit():
+            out.append(("Heat", f"{int(heat) // 1000} °C"))
+        return out
+
+    def extra(self):
+        out = []
+        if self.battery:
+            level = read(self.battery + "/capacity")
+            if level:
+                out.append(("Battery", level + "%" + (" charging" if read(self.battery + "/status") == "Charging" else "")))
+        wifi = read("/proc/net/wireless").splitlines()[2:]
+        out.append(("Wi-Fi", f"{min(100, int(float(wifi[0].split()[2]) * 100 / 70))}%" if wifi else "off"))
+        return out
+
+
+class Pads:
+    """Reads controllers directly. While a game is in front the kernel is told
+    to send only the home button, so sticks cost nothing."""
+    A, B, HOME_BTN = 0x130, 0x131, 0x13C
+    EVENT = struct.Struct("llHHi")
+
+    def __init__(self, action, home):
+        self.action, self.home = action, home
+        self.pads, self.ignored, self.in_menu = {}, set(), True
+        self.scan()
+        GLib.timeout_add_seconds(3, self.scan)
+
+    def scan(self):
+        nodes = set(glob.glob("/dev/input/event*"))
+        self.ignored &= nodes
+        for path in nodes - self.ignored - set(self.pads):
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            except OSError:
+                continue  # just plugged in: permissions come a moment later
+            keys = bytearray(96)
+            fcntl.ioctl(fd, 0x80604521, keys)  # EVIOCGBIT(EV_KEY)
+            if not keys[self.A // 8] >> self.A % 8 & 1:
+                os.close(fd)
+                self.ignored.add(path)
+                continue
+            ident = bytearray(8)
+            fcntl.ioctl(fd, 0x80084502, ident)  # EVIOCGID
+            _, vendor, product, _ = struct.unpack("4H", ident)
+            # no driver for PS5 pads here: the generic one counts from Square
+            ps5 = vendor == 0x054C and product in (0x0CE6, 0x0DF2)
+            middle = {}
+            for axis in (0, 1):
+                info = bytearray(24)
+                try:
+                    fcntl.ioctl(fd, 0x80184540 + axis, info)  # EVIOCGABS
+                    _, low, high, *_ = struct.unpack("6i", info)
+                    middle[axis] = ((low + high) / 2, (high - low) / 2 or 1)
+                except OSError:
+                    pass
+            pad = {"fd": fd, "ps5": ps5, "middle": middle, "held": None, "repeat": 0, "home": 0}
+            self.pads[path] = pad
+            self.mask(pad)
+            pad["watch"] = GLib.io_add_watch(fd, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self.ready, path)
+        return True
+
+    def mask(self, pad):
+        def allow(kind, size, codes):
+            bits = array.array("B", bytes(size))
+            for code in codes:
+                bits[code // 8] |= 1 << code % 8
+            address = bits.buffer_info()[0]
+            try:
+                fcntl.ioctl(pad["fd"], 0x40104593, struct.pack("IIQ", kind, size, address))  # EVIOCSMASK
+            except OSError:
+                pass
+
+        allow(1, 96, [self.HOME_BTN] + ([0x130, 0x131, 0x132] if self.in_menu else []))
+        allow(3, 8, [0, 1, 16, 17] if self.in_menu else [])
+        allow(4, 1, [])
+
+    def set_in_menu(self, value):
+        self.in_menu = value
+        for pad in self.pads.values():
+            self.stop(pad)
+            self.mask(pad)
+
+    def ready(self, fd, condition, path):
+        pad = self.pads[path]
+        try:
+            data = os.read(fd, self.EVENT.size * 64)
+        except BlockingIOError:
+            return True
+        except OSError:
+            data = b""
+        if not data:
+            self.stop(pad)
+            if pad["home"]:
+                GLib.source_remove(pad["home"])
+            os.close(fd)
+            del self.pads[path]
+            return False
+        for *_, kind, code, value in self.EVENT.iter_unpack(data[: len(data) // 24 * 24]):
+            if kind == 1:
+                self.key(pad, code, value)
+            elif kind == 3 and self.in_menu:
+                self.axis(pad, code, value)
+        return True
+
+    def key(self, pad, code, value):
+        if code == self.HOME_BTN:
+            if pad["home"]:
+                GLib.source_remove(pad["home"])
+                pad["home"] = 0
+            if value == 1:
+                def held():
+                    pad["home"] = 0
+                    self.home()
+                    return False
+                pad["home"] = GLib.timeout_add(2000, held)
+        elif value == 1 and self.in_menu:
+            if pad["ps5"]:
+                code = {0x131: self.A, 0x132: self.B}.get(code)
+            if code in (self.A, self.B):
+                self.action("open" if code == self.A else "back")
+
+    def axis(self, pad, code, value):
+        if code in (16, 17):
+            way = (value > 0) - (value < 0)
+        elif code in pad["middle"]:
+            centre, reach = pad["middle"][code]
+            amount = (value - centre) / reach
+            way = (amount > 0.6) - (amount < -0.6)
+            # between the two limits: keep what it was, so it cannot flicker
+            if not way and abs(amount) > 0.4:
+                return
+        else:
+            return
+        horizontal = code in (0, 16)
+        want = {(True, 1): "right", (True, -1): "left", (False, 1): "down", (False, -1): "up"}.get((horizontal, way))
+        source = (code, want)
+        if want and pad["held"] != source:
+            self.stop(pad)
+            pad["held"] = source
+            self.action(want)
+            pad["repeat"] = GLib.timeout_add(450, self.again, pad, want, True)
+        elif not want and pad["held"] and pad["held"][0] == code:
+            self.stop(pad)
+
+    def again(self, pad, want, first):
+        self.action(want)
+        if first:
+            pad["repeat"] = GLib.timeout_add(160, self.again, pad, want, False)
+            return False
+        return True
+
+    def stop(self, pad):
+        if pad["repeat"]:
+            GLib.source_remove(pad["repeat"])
+        pad["repeat"], pad["held"] = 0, None
+
+
+class Menu(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Console Mode")
+        self.child = None  # (name, process, Flatpak id)
+        self.page, self.trail, self.busy, self.overlay = None, [], False, None
+        self.monitor = Monitor()
+        frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        top = Gtk.Box(spacing=12, margin_start=48, margin_end=48, margin_top=30, margin_bottom=16)
+        self.heading, self.clock = self.label("", "title"), self.label("", "title")
+        top.pack_start(self.heading, True, True, 0)
+        top.pack_end(self.clock, False, False, 0)
+        frame.pack_start(top, False, False, 0)
+        self.body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin_start=48, margin_end=48)
+        frame.pack_start(self.body, True, True, 0)
+        self.hint = self.label("", "dim")
+        self.hint.set_margin_start(48)
+        self.hint.set_margin_bottom(12)
+        frame.pack_start(self.hint, False, False, 0)
+        self.status = self.label("", "bar")
+        frame.pack_end(self.status, False, False, 0)
+        self.add(frame)
+        self.connect("key-press-event", self.on_key)
+        self.connect("notify::is-active", lambda *a: self.on_active())
+        self.connect("delete-event", lambda *a: True)
+        self.fullscreen()
+        self.go("home")
+        self.show_all()
+        self.pads = Pads(self.on_pad, self.close_app)
+        if os.path.exists(OVERLAY_FLAG):
+            self.set_overlay(True)
+        self.tick()
+        GLib.timeout_add_seconds(2, self.tick)
+        for number, action in ((signal.SIGUSR1, self.close_app), (signal.SIGUSR2, self.power_menu)):
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, number, lambda act: (act(), True)[1], action)
+
+    # ----- small parts -----
+    def label(self, text, *classes):
+        widget = Gtk.Label(label=text, xalign=0)
+        widget.set_ellipsize(Pango.EllipsizeMode.END)
+        for name in classes:
+            widget.get_style_context().add_class(name)
+        return widget
+
+    def tile(self, name, detail, action, icon=None):
+        button = Gtk.Button()
+        button.get_style_context().add_class("tile")
+        row = Gtk.Box(spacing=16)
+        if icon:
+            row.pack_start(Gtk.Image(icon_name=icon, pixel_size=40), False, False, 0)
+        words = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, valign=Gtk.Align.CENTER)
+        words.pack_start(self.label(name, "name"), False, False, 0)
+        if detail:
+            words.pack_start(self.label(detail, "dim"), False, False, 0)
+        row.pack_start(words, True, True, 0)
+        button.add(row)
+        button.connect("clicked", lambda b: action())
+        return button
+
+    def grid(self, tiles, columns, height):
+        grid = Gtk.Grid(column_spacing=16, row_spacing=16, column_homogeneous=True, row_homogeneous=True)
+        for i, tile in enumerate(tiles):
+            tile.set_size_request(-1, height)
+            grid.attach(tile, i % columns, i // columns, 1, 1)
+        self.body.pack_start(grid, False, False, 0)
+
+    # ----- pages -----
+    def go(self, page, remember=None):
+        """Draw a page and put the focus back where it was, or on the first tile."""
+        for child in self.body.get_children():
+            child.destroy()
+        self.page = page
+        self.hint.set_text("")
+        getattr(self, "page_" + page)()
+        self.body.show_all()
+        tiles = self.tiles()
+        if tiles:
+            tiles[min(remember or 0, len(tiles) - 1)].grab_focus()
+
+    def tiles(self):
+        found = []
+        for box in self.body.get_children():
+            if isinstance(box, Gtk.Grid):
+                found += [c for c in reversed(box.get_children()) if c.get_sensitive()]
+        return found
+
+    def focused(self):
+        tiles = self.tiles()
+        return tiles.index(self.get_focus()) if self.get_focus() in tiles else 0
+
+    def enter(self, page):
+        self.trail.append((self.page, self.focused()))
+        self.go(page)
+
+    def back(self):
+        if self.busy:
+            return
+        if self.trail:
+            self.go(*self.trail.pop())
+
+    def page_home(self):
+        self.heading.set_text("Console Mode")
+        steam = os.access(f"{HOME}/.local/bin/steam-arm", os.X_OK)
+        self.grid([
+            self.tile("Stream from a PC", "Moonlight" if installed(MOONLIGHT) else "Get Moonlight", self.open_moonlight, "video-display"),
+            self.tile("Steam", "Library and Remote Play" if steam else "Get Steam", self.open_steam, "input-gaming"),
+            self.tile("Emulators", "Older consoles", lambda: self.enter("emulators"), "applications-games"),
+            self.tile("Settings", "Sound, Wi-Fi, Bluetooth, monitor", lambda: self.enter("settings"), "preferences-system"),
+            self.tile("Desktop", "Back to KDE", self.leave, "user-desktop"),
+            self.tile("Power", "Sleep, restart, turn off", lambda: self.enter("power"), "system-shutdown"),
+        ], 3, 210)
+        self.hint.set_text("Hold the controller's home button for 2 seconds, or press Search + Esc, to come back here from a game.")
+
+    def page_emulators(self):
+        self.heading.set_text("Emulators")
+        self.grid([
+            self.tile(name, plays if installed(app) else f"{plays}. Get it ({size})",
+                      lambda a=app, n=name, x=args: self.open_flatpak(a, n, x))
+            for app, name, plays, size, args in EMULATORS
+        ], 2, 110)
+        self.hint.set_text("You add your own game files.")
+
+    def page_settings(self):
+        self.heading.set_text("Settings")
+        def level(command, *step):
+            subprocess.run([CONSOLE, command, *step], timeout=10, check=False)
+            self.go("settings", self.focused())
+        sound = subprocess.run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], capture_output=True, text=True, timeout=5, check=False).stdout.split()
+        volume = "Muted" if "[MUTED]" in sound else f"Now {float(sound[1]) * 100:.0f}%" if len(sound) > 1 else "No output"
+        light = next(iter(glob.glob("/sys/class/backlight/*")), "")
+        bright = f"Now {100 * int(read(light + '/brightness')) // int(read(light + '/max_brightness'))}%" if light else ""
+        self.grid([
+            self.tile("Volume down", volume, lambda: level("volume", "-5")),
+            self.tile("Volume up", volume, lambda: level("volume", "+5")),
+            self.tile("Screen darker", bright, lambda: level("brightness", "-10")),
+            self.tile("Screen brighter", bright, lambda: level("brightness", "+10")),
+            self.tile("Wi-Fi", "Choose a network", lambda: self.open("Wi-Fi", ["systemsettings", "kcm_networkmanagement"])),
+            self.tile("Bluetooth", "Pair headphones or a controller", lambda: self.open("Bluetooth", ["systemsettings", "kcm_bluetooth"])),
+            self.tile("Monitor in games", "On: CPU, RAM and heat in the top right corner" if self.overlay else "Off: shows CPU, RAM and heat on top of games", self.toggle_overlay),
+            self.tile("Fix problems", "Check and repair", lambda: self.task("Fix problems", ["/usr/local/bin/shimboot-fix"])),
+        ], 2, 88)
+
+    def page_power(self):
+        self.heading.set_text("Power")
+        run = lambda *c: subprocess.Popen(["sudo", "-n", "systemctl", *c])
+        self.grid([
+            self.tile("Cancel", "", self.back),
+            self.tile("Sleep", "", lambda: (self.back(), run("suspend"))),
+            self.tile("Restart", "Hold Esc + Refresh + Power to start Linux again", lambda: run("reboot")),
+            self.tile("Turn off", "", lambda: run("poweroff")),
+        ], 1, 84)
+
+    def page_task(self):
+        self.output = Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR,
+                                   left_margin=16, right_margin=16, top_margin=12, bottom_margin=12, can_focus=False)
+        scroll = Gtk.ScrolledWindow()
+        scroll.add(self.output)
+        self.body.pack_start(scroll, True, True, 8)
+
+    # ----- running things -----
+    def task(self, title, command, then=None):
+        """Run a command and show what it says."""
+        self.enter("task")
+        self.busy = True
+        self.heading.set_text(title)
+        self.hint.set_text("Working...")
+        started = time.monotonic()
+
+        def add(text):
+            end = self.output.get_buffer().get_end_iter()
+            self.output.get_buffer().insert(end, text)
+            self.output.scroll_to_mark(self.output.get_buffer().get_insert(), 0, False, 0, 0)
+
+        def clock():
+            if self.busy:
+                self.hint.set_text(f"Working... {int(time.monotonic() - started)} s")
+            return self.busy
+
+        def done(code):
+            self.busy = False
+            self.hint.set_text("Finished. Press B or Esc to go back." if code == 0
+                               else "That did not work. Press B or Esc to go back.")
+            if code == 0 and then:
+                then()
+
+        def work():
+            try:
+                with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      stdin=subprocess.DEVNULL, text=True, errors="replace") as process:
+                    for line in process.stdout:
+                        GLib.idle_add(add, line)
+                code = process.returncode
+            except OSError as error:
+                GLib.idle_add(add, f"{error}\n")
+                code = 1
+            GLib.idle_add(done, code)
+
+        GLib.timeout_add_seconds(1, clock)
+        threading.Thread(target=work, daemon=True).start()
+
+    def open(self, name, command, app=None):
+        if self.child:
+            return
+        try:
+            process = subprocess.Popen(command, start_new_session=True, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as error:
+            self.hint.set_text(f"{name} did not open: {error}")
+            return
+        self.child = (name, process, app)
+        self.hint.set_text(f"Opening {name}...")
+        GLib.child_watch_add(GLib.PRIORITY_DEFAULT, process.pid, self.on_closed)
+
+    def on_closed(self, pid, status):
+        self.child = None
+        if self.page != "task":
+            self.go(self.page, self.focused())
+        self.present()
+
+    def close_app(self):
+        """Ask the running app to close, then make it."""
+        if not self.child:
+            return
+        name, process, app = self.child
+
+        def end(number):
+            if self.child and self.child[1] is process:
+                if app:
+                    subprocess.Popen(["flatpak", "kill", app], stderr=subprocess.DEVNULL)
+                try:
+                    os.killpg(process.pid, number)
+                except ProcessLookupError:
+                    pass
+            return False
+
+        if name == "Steam":
+            subprocess.Popen([f"{HOME}/.local/bin/steam-arm", "-shutdown"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            GLib.timeout_add_seconds(15, end, signal.SIGTERM)
+        else:
+            end(signal.SIGTERM)
+        GLib.timeout_add_seconds(20 if name == "Steam" else 5, end, signal.SIGKILL)
+
+    def open_flatpak(self, app, name, args):
+        if installed(app):
+            self.open(name, ["flatpak", "run", app, *args], app)
+        else:
+            self.task(f"Getting {name}", ["sudo", "-n", "flatpak", "install", "--system", "-y", "--noninteractive", "flathub", app])
+
+    def open_moonlight(self):
+        # 720p suits this screen and the processor decodes it easily
+        if not os.path.exists(MOONLIGHT_CONF):
+            os.makedirs(os.path.dirname(MOONLIGHT_CONF), exist_ok=True)
+            with open(MOONLIGHT_CONF, "w") as f:
+                f.write("[General]\nwidth=1280\nheight=720\nfps=60\nbitrate=10000\nvideocfg=1\n")
+        self.open_flatpak(MOONLIGHT, "Moonlight", [])
+
+    def open_steam(self):
+        launcher = f"{HOME}/.local/bin/steam-arm"
+        if os.access(launcher, os.X_OK):
+            self.open("Steam", [launcher, "-bigpicture"])
+        else:
+            self.task("Getting Steam", ["/usr/local/bin/shimboot-steam"])
+
+    def leave(self):
+        self.hint.set_text("Going back to the desktop...")
+        subprocess.Popen([CONSOLE, "leave"])
+
+    def power_menu(self):
+        self.present()
+        if self.page != "power" and not self.busy:
+            self.enter("power")
+
+    # ----- system monitor -----
+    def tick(self):
+        if not (self.overlay or self.is_active()):
+            return True
+        sample = self.monitor.sample()
+        if self.overlay:
+            self.overlay_text.set_text("   ".join(f"{k} {v}" for k, v in sample))
+        if self.is_active():
+            self.status.set_text("        ".join(f"{k}  {v}" for k, v in sample + self.monitor.extra()))
+            self.clock.set_text(time.strftime("%H:%M"))
+        return True
+
+    def set_overlay(self, on):
+        if on and GtkLayerShell:
+            self.overlay = Gtk.Window()
+            GtkLayerShell.init_for_window(self.overlay)
+            GtkLayerShell.set_layer(self.overlay, GtkLayerShell.Layer.OVERLAY)
+            for edge in (GtkLayerShell.Edge.TOP, GtkLayerShell.Edge.RIGHT):
+                GtkLayerShell.set_anchor(self.overlay, edge, True)
+            self.overlay.set_app_paintable(True)
+            self.overlay.set_visual(self.overlay.get_screen().get_rgba_visual())
+            # not self.label(): one that may be cut short would keep the window tiny
+            self.overlay_text = Gtk.Label(label="Monitor")
+            self.overlay_text.get_style_context().add_class("overlay")
+            self.overlay.add(self.overlay_text)
+            self.overlay.show_all()
+            # clicks go through to the game
+            import cairo
+            self.overlay.input_shape_combine_region(cairo.Region())
+        elif self.overlay:
+            self.overlay.destroy()
+            self.overlay = None
+
+    def toggle_overlay(self):
+        self.set_overlay(not self.overlay)
+        if self.overlay:
+            os.makedirs(os.path.dirname(OVERLAY_FLAG), exist_ok=True)
+            open(OVERLAY_FLAG, "w").close()
+        elif os.path.exists(OVERLAY_FLAG):
+            os.remove(OVERLAY_FLAG)
+        self.go("settings", self.focused())
+        self.tick()
+
+    # ----- input -----
+    def on_active(self):
+        if hasattr(self, "pads"):
+            self.pads.set_in_menu(self.is_active())
+            self.tick()
+
+    def on_pad(self, action):
+        if action == "back":
+            self.back()
+        elif action == "open":
+            if self.get_focus() and not self.busy:
+                self.get_focus().clicked()
+        else:
+            self.child_focus(getattr(Gtk.DirectionType, action.upper()))
+
+    def on_key(self, widget, event):
+        if event.keyval in (Gdk.KEY_Escape, Gdk.KEY_BackSpace):
+            self.back()
+            return True
+        return False
+
+
+def main():
+    GLib.set_prgname("shimboot-console-menu")  # labwc's rules look for this name
+    style = Gtk.CssProvider()
+    style.load_from_data(CSS)
+    Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), style, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    Menu()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

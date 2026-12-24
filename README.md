@@ -93,6 +93,8 @@ xz -dc shimboot_corsola_kde_trixie_vX.Y.Z.img.xz | sudo dd of=/dev/rdiskN bs=4m 
 diskutil eject /dev/diskN
 ```
 
+With balenaEtcher, unpack the `.xz` first and flash the `.img`: flashing the `.xz` directly failed at validation for us, although the file is fine.
+
 `/dev/rdiskN` (raw) is much faster than `/dev/diskN`. **Everything on that disk is erased.**
 
 ## Boot on the Chromebook
@@ -114,6 +116,7 @@ Never let the Chromebook take a ChromeOS update while relying on this (RO-firmwa
 - A notification while a Windows game loads.
 - Game Mode turns Android off; compressed swap grew from 1x to 1.75x the RAM.
 - "Fix problems" in the Hub (`shimboot-fix`): checks sound, internet, graphics, memory, the card, packages and Steam, repairs what is safe, and explains the last game crash.
+- Console Mode (`shimboot-console`): a full-screen gaming menu on labwc instead of KDE, for controllers and keyboards. Moonlight streaming, Steam, emulators and a small system monitor. Used once per start; a restart brings the desktop back.
 - Shorter startup: the sound and GPU fixes no longer flush the whole card before the login screen.
 
 ### v1.0.3

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Console Mode
+Comment=Full-screen gaming menu for streaming, Steam and emulators
+Exec=/usr/local/bin/shimboot-hub --console
+Icon=input-gaming
+Terminal=false
+Categories=Game;

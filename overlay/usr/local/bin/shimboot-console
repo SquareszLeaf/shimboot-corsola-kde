@@ -1,0 +1,77 @@
+#!/bin/bash
+# Console Mode: a full-screen gaming menu on labwc instead of the KDE desktop.
+#   shimboot-console setup      install what it needs (small)
+#   shimboot-console start      leave the desktop and open it (closes all apps)
+#   shimboot-console leave      go back to the desktop
+#   shimboot-console session    the session itself (the login manager runs this)
+#   shimboot-console close | power-menu | volume +5|-5|mute | brightness +10|-10
+# KDE stays the default: the login choice is used once, so any restart or crash
+# leads back to the desktop.
+set -u
+ONCE=/etc/sddm.conf.d/90-shimboot-console.conf
+SHARE=/usr/local/share/shimboot
+MENU=/usr/local/bin/shimboot-console-menu
+
+# in a unit of its own: the restart ends the session that asked for it
+relogin() { sudo -n systemd-run -q --collect --no-block systemctl restart sddm.service; }
+ready() { command -v labwc >/dev/null && ls /usr/lib/*/girepository-1.0/GtkLayerShell-0.1.typelib \
+  /usr/lib/python3/dist-packages/gi/_gi_cairo*.so >/dev/null 2>&1; }
+
+case "${1:-}" in
+  ready) ready ;;
+  setup)
+    ready && { echo "Console Mode is ready."; exit 0; }
+    echo "Installing Console Mode (a few MB)..."
+    sudo -n apt-get update -qq
+    sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+      labwc gir1.2-gtklayershell-0.1 python3-gi-cairo >/dev/null
+    ready && echo "Console Mode is ready." || { echo "The installation failed. Is the internet working?"; exit 1; } ;;
+  start)
+    ready || { echo "Run setup first."; exit 1; }
+    printf '[Autologin]\nSession=shimboot-console.desktop\n' | sudo -n tee "$ONCE" >/dev/null
+    relogin ;;
+  leave)
+    sudo -n rm -f "$ONCE"; relogin ;;
+  session)
+    sudo -n rm -f "$ONCE"
+    # parts of the KDE session can outlive it
+    systemctl --user stop plasma-workspace.target graphical-session.target 'plasma-*.service' 2>/dev/null
+    systemctl --user unset-environment WAYLAND_DISPLAY DISPLAY KDE_FULL_SESSION 2>/dev/null
+    # the card the screen is on; another one only draws, a third is a dummy
+    for c in /sys/class/drm/card*-eDP-*; do c=$(basename "$c"); export WLR_DRM_DEVICES="/dev/dri/${c%%-*}"; done
+    export XDG_CURRENT_DESKTOP=labwc XDG_SESSION_TYPE=wayland QT_QPA_PLATFORM="wayland;xcb" MOZ_ENABLE_WAYLAND=1
+    was=$(shimboot-game-mode status)
+    [ "$was" = on ] || shimboot-game-mode on >/dev/null 2>&1 &
+    # the power button opens a menu instead of switching off at once
+    systemd-inhibit --what=handle-power-key --who="Console Mode" --why="power menu" \
+      labwc -C "$SHARE/labwc" -s "$0 menu" >"${XDG_RUNTIME_DIR:-/tmp}/shimboot-console.log" 2>&1
+    [ "$was" = on ] || shimboot-game-mode off >/dev/null 2>&1
+    relogin ;;
+  menu)
+    export XDG_CURRENT_DESKTOP=labwc
+    dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP 2>/dev/null
+    # open it again after a crash, but give up when it cannot stay open
+    fast=0
+    while true; do
+      t=$SECONDS; "$MENU"
+      [ $((SECONDS - t)) -lt 5 ] && fast=$((fast + 1)) || fast=0
+      [ "$fast" -ge 3 ] && break
+    done
+    labwc --exit ;;
+  close) pkill -USR1 -u "$(id -u)" -f "^/usr/bin/python3 -I $MENU" ;;
+  power-menu) pkill -USR2 -u "$(id -u)" -f "^/usr/bin/python3 -I $MENU" ;;
+  volume)
+    case "${2:-}" in
+      mute) wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle ;;
+      +*) wpctl set-mute @DEFAULT_AUDIO_SINK@ 0; wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ "${2#+}%+" ;;
+      -*) wpctl set-volume @DEFAULT_AUDIO_SINK@ "${2#-}%-" ;;
+    esac ;;
+  brightness)
+    for b in /sys/class/backlight/*; do
+      max=$(cat "$b/max_brightness"); new=$(( $(cat "$b/brightness") + max * ${2:-0} / 100 ))
+      # never fully dark
+      [ "$new" -lt $((max / 20)) ] && new=$((max / 20)); [ "$new" -gt "$max" ] && new=$max
+      echo "$new" | sudo -n tee "$b/brightness" >/dev/null
+    done ;;
+  *) sed -n '2,8p' "$0" | sed 's/^# \?//'; exit 2 ;;
+esac
