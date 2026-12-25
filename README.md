@@ -104,7 +104,9 @@ With balenaEtcher, unpack the `.xz` first and flash the `.img`: flashing the `.x
 3. Shimboot shows the OS menu and **auto-boots the Linux rootfs after 5 seconds** (our patched `bootstrap.sh`; press any key for the normal menu, e.g. `rescue 3`).
 4. SDDM autologins `user` into Plasma 6 Wayland. First boot auto-expands the partition.
 
-Never let the Chromebook take a ChromeOS update while relying on this (RO-firmware anti-shim patch), and don't pick the `ChromeOS_ROOT-*` entries in the Shimboot menu.
+ChromeOS updates: one Lenovo 300e Yoga Gen 4 (not enrolled) still starts Shimboot with ChromeOS 158.0.8127.135 installed. Later versions are untested, so an update could still cause problems.
+
+Don't pick the `ChromeOS_ROOT-*` entries in the Shimboot menu. To use ChromeOS, shut down, take the stick out and power on normally.
 
 ## Release notes
 
